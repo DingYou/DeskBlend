@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key><string>local.deskblend.DeskBlend.Login</string>
+    <key>CFBundleName</key><string>DeskBlendLogin</string>
+    <key>CFBundleDisplayName</key><string>DeskBlend 登录接收端</string>
+    <key>CFBundleExecutable</key><string>DeskBlendLogin</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>LSUIElement</key><true/>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSBonjourServices</key>
+    <array><string>_db-login._tcp</string></array>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>在登录窗口接收你已授权的另一台 Mac 的受限手动输入。</string>
+</dict>
+</plist>

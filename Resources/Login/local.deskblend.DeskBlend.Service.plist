@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>local.deskblend.DeskBlend.Service</string>
+    <key>BundleProgram</key><string>Contents/Helpers/DeskBlendService</string>
+    <key>MachServices</key>
+    <dict><key>local.deskblend.DeskBlend.Service</key><true/></dict>
+    <key>AssociatedBundleIdentifiers</key>
+    <array><string>local.deskblend.DeskBlend</string></array>
+    <key>ProcessType</key><string>Background</string>
+</dict>
+</plist>

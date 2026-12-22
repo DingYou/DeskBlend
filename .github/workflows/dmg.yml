@@ -1,0 +1,53 @@
+name: Sign DeskBlend DMG
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag containing the prebuilt ZIP
+        type: string
+        required: true
+      zip_sha256:
+        description: SHA-256 from the trusted local build (64 lowercase hex digits)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  sign:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    environment: dmg-signing
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the matching prebuilt archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]
+          version=$(plutil -extract CFBundleShortVersionString raw -o - Resources/Info.plist)
+          minimum=$(plutil -extract LSMinimumSystemVersion raw -o - Resources/Info.plist)
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "DeskBlend-$version-macOS-$minimum-prebuilt.zip" --output "$RUNNER_TEMP/prebuilt.zip"
+      - name: Verify archive and sign app and disk image
+        env:
+          ZIP_SHA256: ${{ inputs.zip_sha256 }}
+          DESKBLEND_CERT_SHA256: ${{ vars.DESKBLEND_CERT_SHA256 }}
+          DESKBLEND_P12_BASE64: ${{ secrets.DESKBLEND_P12_BASE64 }}
+          DESKBLEND_P12_PASSWORD: ${{ secrets.DESKBLEND_P12_PASSWORD }}
+        run: bash Scripts/sign-dmg.sh "$RUNNER_TEMP/prebuilt.zip" "$ZIP_SHA256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: DeskBlend-dmg
+          path: |
+            dist/*.dmg
+            dist/*.dmg.sha256
+          if-no-files-found: error
+          compression-level: 0

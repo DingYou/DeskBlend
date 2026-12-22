@@ -1,0 +1,390 @@
+import AppKit
+import SwiftUI
+import UserNotifications
+
+@main
+struct DeskBlendApp {
+    static let permissionsArgument = "--show-permissions"
+
+    @MainActor static func openInstance(at url: URL, configuration: NSWorkspace.OpenConfiguration) async throws -> pid_t {
+        guard url.pathExtension == "app" else { throw CocoaError(.fileNoSuchFile) }
+        let instance = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+        return instance.processIdentifier
+    }
+
+    @MainActor static func main() {
+        if CommandLine.arguments.contains(PermissionProbe.argument) {
+            exit(PermissionProbe.encode(.current()))
+        }
+        #if DEBUG
+        if CommandLine.arguments.contains("--check-scratch-vault") {
+            do {
+                try LocalVault.checkIsolatedStorage()
+                print("Isolated Keychain identity and trust round trip OK · test records removed")
+            } catch { print(error.localizedDescription); exit(EXIT_FAILURE) }
+            return
+        }
+        #endif
+        if CommandLine.arguments.contains("--self-check") {
+            exit(Diagnostics.run() ? EXIT_SUCCESS : EXIT_FAILURE)
+        }
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
+    private var item: NSStatusItem?
+    private var window: NSWindow?
+    private var model: AppModel!
+    private var displayRefresh: Task<Void, Never>?
+    private var lastInvitation: [String: TimeInterval] = [:]
+    private var entryPin: String?
+    private var entryAlert: String?
+    private var menuTransfer: UUID?
+    private static let cableID = "deskblend.cable"
+    private static let pairAction = "deskblend.start"
+    private static let ignoreAction = "deskblend.ignore"
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        #if DEBUG
+        if let index = CommandLine.arguments.firstIndex(of: "--render-pages"),
+           index + 1 < CommandLine.arguments.count {
+            let directory = URL(fileURLWithPath: CommandLine.arguments[index + 1], isDirectory: true)
+            Task { await VisualCheck.render(to: directory) }
+            return
+        }
+        #endif
+        model = AppModel()
+        if CommandLine.arguments.contains(DeskBlendApp.permissionsArgument) { model.page = .permissions }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.imagePosition = .imageLeading
+        item.button?.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        item.menu = NSMenu()
+        item.menu?.autoenablesItems = false
+        item.menu?.delegate = self
+        self.item = item
+        model.onUpdate = { [weak self] in self?.updateStatus() }
+        model.onAlert = { [weak self] peer, cable in self?.notify(peer, cable: cable) }
+        model.onClearAlert = { id in
+            guard Bundle.main.bundleIdentifier == "local.deskblend.DeskBlend" else { return }
+            let center = UNUserNotificationCenter.current()
+            center.removePendingNotificationRequests(withIdentifiers: [id])
+            center.removeDeliveredNotifications(withIdentifiers: [id])
+        }
+        installMainMenu()
+        installAlerts()
+        observeSystem()
+        model.launch()
+        updateStatus()
+        showWindow()
+    }
+
+    private func installMainMenu() {
+        let main = NSMenu()
+        let app = NSMenu()
+        let appItem = NSMenuItem()
+        main.addItem(appItem)
+        appItem.submenu = app
+        app.addItem(withTitle: "关于 DeskBlend", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        app.addItem(.separator())
+        app.addItem(withTitle: "隐藏 DeskBlend", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        app.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        app.addItem(withTitle: "退出 DeskBlend", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let edit = NSMenu(title: "编辑")
+        let editItem = NSMenuItem()
+        main.addItem(editItem)
+        editItem.submenu = edit
+        edit.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        NSApp.mainMenu = main
+    }
+
+    private func observeSystem() {
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+                     NSWorkspace.sessionDidResignActiveNotification] {
+            workspace.addObserver(self, selector: #selector(suspend), name: name, object: nil)
+        }
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification,
+                     NSWorkspace.sessionDidBecomeActiveNotification] {
+            workspace.addObserver(self, selector: #selector(resume), name: name, object: nil)
+        }
+        let distributed = DistributedNotificationCenter.default()
+        distributed.addObserver(self, selector: #selector(lockScreen), name: .init("com.apple.screenIsLocked"), object: nil)
+        distributed.addObserver(self, selector: #selector(unlockScreen), name: .init("com.apple.screenIsUnlocked"), object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(screenChange),
+                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(profileChange),
+                                                name: NSScreen.colorSpaceDidChangeNotification, object: nil)
+    }
+    @objc private func lockScreen() { model.reportedLock(true) }
+    @objc private func unlockScreen() { model.reportedLock(false) }
+    @objc private func suspend(_ note: Notification) {
+        switch note.name {
+        case NSWorkspace.screensDidSleepNotification: model.suspend(.display)
+        case NSWorkspace.sessionDidResignActiveNotification: model.suspend(.inactive)
+        default: model.suspend()
+        }
+    }
+    @objc private func resume(_ note: Notification) {
+        switch note.name {
+        case NSWorkspace.screensDidWakeNotification: model.resume(.display)
+        case NSWorkspace.sessionDidBecomeActiveNotification: model.resume(.inactive)
+        default: model.resume()
+        }
+    }
+    @objc private func profileChange() { model.colorSync.displaysChanged() }
+    @objc private func screenChange() {
+        model.cancelEdge()
+        model.brightnessSync.displaysChanged()
+        model.desk.session.stop(now: model.now)
+        displayRefresh?.cancel()
+        displayRefresh = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard let self, !Task.isCancelled else { return }
+            model.desk.updateScreens(Monitor.current())
+            model.colorSync.displaysChanged()
+            model.brightnessSync.displaysChanged()
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if let model, model.desk.session.role == .requesting, model.desk.inputAllowed() {
+            let ready = NSApp.isActive && NSWorkspace.shared.frontmostApplication == .current
+            model.desk.session.activationChanged(active: true, frontmost: ready, now: model.now)
+        }
+        model?.refreshPermissions()
+        if model?.page == .permissions { model?.reviewPermissions() }
+        model?.refreshNotifications()
+        if let model, model.page == .access {
+            Task { await model.access.login.refresh() }
+        }
+    }
+    func applicationDidResignActive(_ notification: Notification) {
+        model?.cancelEdge()
+        model?.access.control.cancel(.focus)
+        if let model { model.desk.session.activationChanged(active: false, frontmost: false, now: model.now) }
+    }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let model else { return .terminateNow }
+        model.terminate()
+        let cleanup = model.exchange.files.cleanup
+        guard cleanup.pending else { return .terminateNow }
+        Task {
+            await cleanup.drain()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+    func applicationWillTerminate(_ notification: Notification) {
+        displayRefresh?.cancel()
+        model?.terminate()
+    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showWindow()
+        return true
+    }
+
+    @objc private func showWindow() {
+        guard let model else { return }
+        if window == nil {
+            let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 910, height: 705),
+                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                               backing: .buffered, defer: false)
+            win.title = "DeskBlend"
+            win.titleVisibility = .hidden
+            win.titlebarAppearsTransparent = true
+            win.isReleasedWhenClosed = false
+            win.isMovableByWindowBackground = false
+            win.contentView = NSHostingView(rootView: RootView(model: model))
+            win.setContentSize(.init(width: 910, height: 705))
+            win.contentMinSize = .init(width: 838, height: 622)
+            win.center()
+            win.setFrameAutosaveName("DeskBlend.main")
+            NotificationCenter.default.addObserver(self, selector: #selector(visibilityChanged),
+                name: NSWindow.didChangeOcclusionStateNotification, object: win)
+            window = win
+        }
+        guard let window else { return }
+        model.refreshPermissions()
+        model.windows.willShow(window, asMain: true)
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func visibilityChanged(_ notification: Notification) {
+        guard let window else { return }
+        model.windowVisible = window.occlusionState.contains(.visible)
+    }
+
+    private func updateStatus() {
+        guard let button = item?.button else { return }
+        Self.configureStatusButton(button, model: model)
+    }
+
+    static func configureStatusButton(_ button: NSButton, model: AppModel) {
+        let symbol: String = switch model.desk.session.role {
+        case .driving: "cursorarrow.motionlines"
+        case .receiving: "arrow.down.left.and.arrow.up.right"
+        default: model.links.confirmation != nil || model.cable != nil ? "bell.badge" : "display.2"
+        }
+        if button.image?.name() != symbol {
+            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "DeskBlend")
+        }
+        let text = model.showLatency ? " " + model.latencyText : ""
+        if button.title != text { button.title = text }
+        button.toolTip = [model.links.online == nil ? model.serviceTitle : model.sessionTitle, model.links.online?.name, model.links.online?.route.kind.rawValue,
+                          model.links.online == nil ? nil : model.latencyText].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        menu.removeAllItems()
+        func add(_ title: String, _ action: Selector? = nil, key: String = "") {
+            let entry = menu.addItem(withTitle: title, action: action, keyEquivalent: key)
+            entry.target = self
+            entry.isEnabled = action != nil
+        }
+        if model.reopening { add("正在重新打开 DeskBlend…"); return }
+        add(model.links.online.map { "\($0.name) · \($0.route.kind.rawValue) · \(model.latencyText)" } ?? model.serviceTitle)
+        add(model.sessionTitle)
+        menu.addItem(.separator())
+        if model.links.confirmation != nil {
+            add("核对配对码…", #selector(openConnection))
+        } else if let peer = model.cable {
+            entryPin = peer.pin
+            entryAlert = model.alertID
+            add("与 \(peer.name) 开始配对…", #selector(pair))
+            add("忽略本次插线", #selector(ignoreCable))
+        } else if !model.running {
+            add(model.startTitle, #selector(discover))
+        } else if model.links.needsPairing != nil {
+            add("重新配对…", #selector(openConnection))
+        } else if model.links.online == nil && model.hasPair {
+            add("立即重试", #selector(retry))
+        } else if !model.hasPair {
+            add("取消查找", #selector(cancelSearch))
+        }
+        if model.access.wake.canWake, let peer = model.links.trusted {
+            add("唤醒 \(peer.name)", #selector(wakePeer))
+        } else if model.access.wake.status == .waiting {
+            add("等待对端重新连接…", #selector(openAccess))
+        }
+        if let offer = model.access.control.offer {
+            add("控制对端\(offer.surface.title)…", #selector(controlLogin))
+        }
+        if model.desk.session.enabled {
+            if model.desk.session.role != .local { add("返回本机", #selector(returnHome)) }
+            else if model.desk.session.localCapture { add("控制对端", #selector(drive)) }
+        }
+        if !model.inputRequested && !model.probe.isActive { add("开启输入共享", #selector(enableInput)) }
+        if model.inputRequested { add("关闭输入共享", #selector(disableInput)) }
+        let files = model.exchange.files
+        menuTransfer = files.active.first?.offer.id ?? files.waitingOffer
+        if menuTransfer != nil {
+            add(files.active.first?.summary ?? "等待传输下一项…", #selector(openExchange))
+            add("取消文件传输", #selector(cancelTransfer))
+        } else {
+            add("剪贴板与文件…", #selector(openExchange))
+        }
+        if model.inputRequested || model.probe.isActive || model.exchangeChoice != .off || model.colorSync.options.enabled ||
+            model.brightnessSync.options.enabled || model.access.edgeLockEnabled {
+            add(model.sharing && model.desk.session.localCapture ? "停止全部共享    ⌃⌥Esc" : "停止共享与检测", #selector(stopInput))
+        }
+        menu.addItem(.separator())
+        add("打开 DeskBlend…", #selector(showWindow), key: ",")
+        add("屏幕排列…", #selector(openLayout))
+        add("色温与亮度同步…", #selector(openColorSync))
+        add("登录与唤醒…", #selector(openAccess))
+        menu.addItem(.separator())
+        add("退出 DeskBlend", #selector(quit), key: "q")
+    }
+
+    @objc private func openConnection() { model.page = .connection; showWindow() }
+    @objc private func openLayout() { model.page = .layout; showWindow() }
+    @objc private func openColorSync() { model.page = .colorSync; showWindow() }
+    @objc private func openExchange() { model.page = .exchange; showWindow() }
+    @objc private func openAccess() { model.page = .access; showWindow() }
+    @objc private func controlLogin() { model.showController() }
+    @objc private func wakePeer() { model.wakePeer(); openAccess() }
+    @objc private func cancelTransfer() {
+        let files = model.exchange.files
+        if let menuTransfer, files.waitingOffer == menuTransfer || files.active.contains(where: { $0.offer.id == menuTransfer }) {
+            files.cancel(menuTransfer)
+        }
+    }
+    @objc private func pair() {
+        guard let entryPin, let entryAlert, model.currentAlert(entryAlert, pin: entryPin) else { return }
+        model.pair(entryPin)
+        openConnection()
+    }
+    @objc private func ignoreCable() {
+        guard let entryPin, let entryAlert, model.currentAlert(entryAlert, pin: entryPin) else { return }
+        model.cable = nil
+        updateStatus()
+    }
+    @objc private func retry() { model.retryConnection() }
+    @objc private func cancelSearch() { if !model.hasPair { model.stopDiscovery() } }
+    @objc private func discover() { model.startDiscovery(); openConnection() }
+    @objc private func drive() { model.desk.session.takeOver(now: model.now) }
+    @objc private func returnHome() { model.desk.session.stop(now: model.now) }
+    @objc private func stopInput() { model.stopAllSharing() }
+    @objc private func disableInput() { model.setSharing(false) }
+    @objc private func enableInput() { model.setSharing(true); if !model.sharing { showWindow() } }
+    @objc private func quit() { NSApp.terminate(nil) }
+
+    private func installAlerts() {
+        guard Bundle.main.bundleIdentifier == "local.deskblend.DeskBlend" else { return }
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        // All notifications in this app are short-lived invitations.
+        center.removeAllPendingNotificationRequests()
+        center.removeAllDeliveredNotifications()
+        let pair = UNNotificationAction(identifier: Self.pairAction, title: "开始配对", options: [.foreground, .authenticationRequired])
+        let ignore = UNNotificationAction(identifier: Self.ignoreAction, title: "忽略", options: [])
+        center.setNotificationCategories([UNNotificationCategory(identifier: Self.cableID,
+            actions: [pair, ignore], intentIdentifiers: [], options: [])])
+    }
+    private func notify(_ peer: NearbyPeer, cable: Bool) {
+        guard model.notifications == .on, let id = model.alertID else { return }
+        if !cable, model.now - (lastInvitation[peer.pin] ?? -100) < 20 { return }
+        if !cable { lastInvitation[peer.pin] = model.now }
+        let content = UNMutableNotificationContent()
+        content.title = cable ? "发现通过线缆连接的 Mac" : "收到配对请求"
+        content.body = cable ? "\(peer.name) · \(peer.route.kind.rawValue)" : "在两台 Mac 上核对与 \(peer.name) 的配对码。"
+        if cable { content.categoryIdentifier = Self.cableID }
+        content.userInfo = ["pin": peer.pin]
+        let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request) { _ in }
+    }
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        let id = notification.request.identifier
+        let pin = notification.request.content.userInfo["pin"] as? String
+        let current = await MainActor.run { [weak self] in
+            guard let self, let pin else { return false }
+            return self.model?.currentAlert(id, pin: pin) == true
+        }
+        return current ? [.banner, .list] : []
+    }
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                            withCompletionHandler completionHandler: @escaping () -> Void) {
+        let action = response.actionIdentifier
+        let id = response.notification.request.identifier
+        let pin = response.notification.request.content.userInfo["pin"] as? String
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let model = self.model, let pin, model.currentAlert(id, pin: pin) else { return }
+            if action == Self.ignoreAction {
+                if model.cable?.pin == pin { model.cable = nil }
+                return
+            }
+            if action == Self.pairAction, model.cable?.pin == pin { model.pair(pin) }
+            self.openConnection()
+        }
+        completionHandler()
+    }
+}

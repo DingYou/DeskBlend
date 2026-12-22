@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>local.deskblend.DeskBlend.Login</string>
+    <key>LimitLoadToSessionType</key><string>LoginWindow</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Library/Application Support/DeskBlend/DeskBlendLogin.app/Contents/MacOS/DeskBlendLogin</string>
+    </array>
+    <key>AssociatedBundleIdentifiers</key>
+    <array><string>local.deskblend.DeskBlend</string></array>
+    <key>RunAtLoad</key><true/>
+    <key>ProcessType</key><string>Interactive</string>
+</dict>
+</plist>

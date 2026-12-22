@@ -1,0 +1,21 @@
+# Local notes and research
+/.docs/
+
+# SwiftPM and packaging
+/.build/
+/.swiftpm/
+/dist/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+.DS_Store
+
+# Local signing material
+*.p12
+*.pfx
+*.pem
+*.key
+*.keychain
+*.keychain-db
+.env
+.env.*

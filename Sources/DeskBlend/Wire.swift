@@ -1,0 +1,66 @@
+import Foundation
+
+enum Packet: Codable, Equatable, Sendable {
+    case hello(version: Int, name: String, kind: LinkKind, known: Bool, token: UUID,
+               exchange: Int? = nil, access: Int? = nil, colorSync: Int? = nil, brightnessSync: Int? = nil)
+    case brightnessSync(BrightnessSignal)
+    case colorSync(ColorSignal)
+    case access(AccessSignal)
+    case share(ShareSignal)
+    case ping(UInt64)
+    case pong(UInt64)
+    case offer(UUID, Data)
+    case commit(UUID, Data)
+    case reveal(UUID, Data)
+    case approve(UUID, Data)
+    case decline(UUID)
+    case established
+    case forget
+    case site([Monitor], ready: Bool)
+    case layout(LayoutUpdate)
+    case input(InputCommand)
+}
+
+enum WireError: Error {
+    case invalidSize, invalidPeer, invalidPath, overload, timeout, protocolViolation, stopped
+}
+
+struct WireCodec {
+    static let limit = 32_768
+    private var buffer = Data()
+    var bufferedBytes: Int { buffer.count }
+    static func encode(_ packet: Packet) throws -> Data {
+        let bytes = try JSONEncoder().encode(packet)
+        guard bytes.count <= limit else { throw WireError.invalidSize }
+        var count = UInt32(bytes.count).bigEndian
+        return withUnsafeBytes(of: &count) { Data($0) } + bytes
+    }
+    mutating func append(_ data: Data) throws -> [Packet] {
+        buffer.append(data)
+        var result: [Packet] = []
+        while buffer.count >= 4 {
+            let length = buffer.prefix(4).reduce(0) { $0 << 8 | Int($1) }
+            guard (1...Self.limit).contains(length) else { throw WireError.invalidSize }
+            guard buffer.count >= length + 4 else { break }
+            let payload = buffer.dropFirst(4).prefix(length)
+            result.append(try JSONDecoder().decode(Packet.self, from: payload))
+            buffer.removeFirst(4 + length)
+        }
+        guard buffer.count <= Self.limit + 4 else { throw WireError.invalidSize }
+        return result
+    }
+}
+
+extension Packet {
+    /// Under pressure merge only consecutive undragged moves in the same
+    /// session, never across a button, modifier, gesture, phase or heartbeat.
+    func combined(with newer: Self) -> Self? {
+        guard case .input(.event(let id, let a, let left)) = self,
+              case .input(.event(let other, let b, let right)) = newer,
+              id == other, a < b, left.flags == right.flags,
+              case .move(let start, nil, let p) = left.action,
+              case .move(let end, nil, let q) = right.action, p == q else { return nil }
+        let sum = InputFrame(.move(delta: start + end, drag: nil, pressure: p), flags: left.flags)
+        return sum.valid ? .input(.event(id, b, sum)) : nil
+    }
+}
