@@ -68,8 +68,12 @@ subject=$(/usr/bin/openssl x509 -in "$scratch/cert.pem" -noout -subject -nameopt
 [[ $subject =~ ^subject=[[:space:]]*CN=DeskBlend\ Local\ Code\ Signing$ ]] || fail "Unexpected signing certificate name."
 /usr/bin/openssl x509 -in "$scratch/cert.pem" -outform der > "$scratch/cert.der"
 [[ $(shasum -a 256 "$scratch/cert.der" | cut -d' ' -f1) == "$pin" ]] || fail "Signing key does not match the pinned certificate."
-identity=$(shasum -a 1 "$scratch/cert.der" | cut -d' ' -f1)
-requirement="certificate leaf = H\"$identity\""
+certificate_identity=$(shasum -a 1 "$scratch/cert.der" | cut -d' ' -f1)
+requirement="certificate leaf = H\"$certificate_identity\""
+# macOS 26 can fail to resolve a self-signed certificate by its SHA-1 hash
+# even when the imported key is usable. The exact subject is unique in this
+# temporary keychain, while the pinned hash remains the verification contract.
+identity='DeskBlend Local Code Signing'
 sign() { codesign --force --timestamp=none --keychain "$keychain" --sign "$identity" "$@"; }
 umask 022
 sign --options runtime --identifier local.deskblend.DeskBlend "$app"
