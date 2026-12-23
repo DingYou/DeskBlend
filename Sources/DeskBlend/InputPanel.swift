@@ -36,8 +36,17 @@ struct InputPanel: View {
                     }
                 }
             }
+            shortcuts
             Panel {
                 VStack(spacing: 15) {
+                    LabeledRow(icon: "computermouse", title: "跨屏鼠标滚轮",
+                               detail: "仅在控制对端时生效，不影响触控板。") {
+                        HStack(spacing: 20) {
+                            Toggle("反转垂直滚动", isOn: $model.reverseVerticalScroll)
+                            Toggle("反转水平滚动", isOn: $model.reverseHorizontalScroll)
+                        }.toggleStyle(.switch)
+                    }
+                    Divider()
                     HStack(spacing: 12) {
                         Image(systemName: "cursorarrow.motionlines").font(.title3).foregroundStyle(Theme.blue)
                             .frame(width: 32)
@@ -99,6 +108,34 @@ struct InputPanel: View {
             Text("将暂停输入共享，只拦截手势和滚动。请尝试轻扫两次，结束后再次操作确认恢复。测试结束会恢复原开关，按 ⌃⌥Esc 会停止全部共享。")
         }
     }
+
+    private var shortcuts: some View {
+        Panel {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("快捷键").font(.headline)
+                LabeledRow(icon: "macwindow", title: "⌘Q · DeskBlend",
+                           detail: model.quitOnCommandQ
+                               ? "退出会断开连接并停止共享。只想关闭窗口可按 ⌘W。"
+                               : "与 ⌘W 一样保留共享。可从菜单栏选择「退出 DeskBlend」。") {
+                    Picker("⌘Q", selection: $model.quitOnCommandQ) {
+                        Text("关闭窗口").tag(false)
+                        Text("完全退出").tag(true)
+                    }.labelsHidden().pickerStyle(.segmented)
+                }
+                Divider()
+                LabeledRow(icon: "lock", title: "⌃⌘Q · 锁屏",
+                           detail: model.lockAllMacs
+                               ? "两端输入共享就绪时一起锁屏。对端离线或版本不支持时只锁本机。"
+                               : "在本机操作时只锁本机，跨屏控制时只锁对端。") {
+                    Picker("⌃⌘Q 锁屏范围", selection: $model.lockAllMacs) {
+                        Text("当前控制的 Mac").tag(false)
+                        Text("所有 Mac").tag(true)
+                    }.labelsHidden().pickerStyle(.segmented)
+                }
+            }
+        }
+    }
+
     private var probeDescription: String {
         if model.probeIntercept { return "仅拦截手势和滚动。用 ⌃⌥Esc 立即结束。测试后请复测第一次轻扫。" }
         if model.probe.isActive { return "请操作触控板。勾选代表识别到事件，仍需对照目标窗口的实际响应。" }

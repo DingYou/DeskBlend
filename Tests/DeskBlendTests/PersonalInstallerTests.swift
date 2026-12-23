@@ -8,25 +8,35 @@ import Testing
 
 final class FakeJobs: SetupSystem {
     var active = false
+    var loadDelay = 0
+    private var pendingLoads = 0
     var starts = 0
     var stops = 0
     var retired = 0
     var failRetirement = false
     var failedStarts = 0
     var failStop = false
-    func loaded() -> Bool { active }
+    func loaded() -> Bool {
+        if !active, pendingLoads > 0 {
+            pendingLoads -= 1
+            if pendingLoads == 0 { active = true }
+        }
+        return active
+    }
     func start() throws {
         starts += 1
         if failedStarts > 0 {
             failedStarts -= 1
             throw SetupError.system
         }
-        active = true
+        pendingLoads = loadDelay
+        active = loadDelay == 0
     }
     func stop() throws {
         stops += 1
         if failStop { throw SetupError.system }
         active = false
+        pendingLoads = 0
     }
     func retire() throws {
         if failRetirement { throw SetupError.keychain }
@@ -642,6 +652,18 @@ final class SetupFixture {
         #expect(try repair() == .reloaded)
         #expect(f.jobs.active && f.jobs.stops == stops && f.jobs.starts == 6)
         #expect(f.jobs.retired == 1 && f.paths.matchesJobs() && f.paths.loadPins() == payload.pins)
+    }
+
+    @Test func delayedLaunchdRegistrationDoesNotFailAnInstall() throws {
+        let f = try SetupFixture()
+        let payload = try f.payload(12).0
+        f.jobs.loadDelay = 3
+
+        #expect(try f.installer.apply(payload) == .installed)
+        #expect(f.jobs.active && f.paths.matchesJobs())
+        f.jobs.active = false
+        #expect(try f.installer.apply(payload) == .current)
+        #expect(f.jobs.active)
     }
 
     @Test func installRepeatRepairUpgradeAndRemove() throws {

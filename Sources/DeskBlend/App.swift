@@ -49,6 +49,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private static let pairAction = "deskblend.start"
     private static let ignoreAction = "deskblend.ignore"
 
+    init(model: AppModel? = nil) {
+        self.model = model
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if DEBUG
         if let index = CommandLine.arguments.firstIndex(of: "--render-pages"),
@@ -58,7 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             return
         }
         #endif
-        model = AppModel()
+        if model == nil { model = AppModel() }
         if CommandLine.arguments.contains(DeskBlendApp.permissionsArgument) { model.page = .permissions }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.imagePosition = .imageLeading
@@ -75,7 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             center.removePendingNotificationRequests(withIdentifiers: [id])
             center.removeDeliveredNotifications(withIdentifiers: [id])
         }
-        installMainMenu()
+        NSApp.mainMenu = Self.makeMainMenu(for: model)
         installAlerts()
         observeSystem()
         model.launch()
@@ -83,7 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         showWindow()
     }
 
-    private func installMainMenu() {
+    static func makeMainMenu(for model: AppModel) -> NSMenu {
         let main = NSMenu()
         let app = NSMenu()
         let appItem = NSMenuItem()
@@ -94,14 +98,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         app.addItem(withTitle: "隐藏 DeskBlend", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         app.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         app.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-        app.addItem(withTitle: "退出 DeskBlend", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        // Give ⌘W a second key equivalent without duplicating its visible menu item.
+        let close = app.addItem(withTitle: "关闭当前窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "")
+        close.isHidden = true
+        close.allowsKeyEquivalentWhenHidden = true
+        let quit = app.addItem(withTitle: "退出 DeskBlend", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        model.onQuitShortcutChanged = { [weak close, weak quit] terminate in
+            close?.keyEquivalent = terminate ? "" : "q"
+            quit?.keyEquivalent = terminate ? "q" : ""
+        }
+        model.onQuitShortcutChanged?(model.quitOnCommandQ)
         let edit = NSMenu(title: "编辑")
         let editItem = NSMenuItem()
         main.addItem(editItem)
         editItem.submenu = edit
         edit.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
-        NSApp.mainMenu = main
+        return main
     }
 
     private func observeSystem() {
@@ -270,10 +283,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         } else if !model.hasPair {
             add("取消查找", #selector(cancelSearch))
         }
-        if model.access.wake.canWake, let peer = model.links.trusted {
-            add("唤醒 \(peer.name)", #selector(wakePeer))
-        } else if model.access.wake.status == .waiting {
-            add("等待对端重新连接…", #selector(openAccess))
+        let wake = model.access.wake
+        if let peer = model.links.trusted {
+            if wake.status == .waiting {
+                add("正在唤醒 \(peer.name)…")
+            } else if wake.canWake {
+                switch wake.status {
+                case .timedOut: add("唤醒超时，30 秒内未收到响应")
+                case .noRoute: add("唤醒失败，未找到匹配的局域网")
+                case .failed: add("唤醒失败，未能发送唤醒包")
+                case .displayFailed: add("唤醒失败，未能点亮对端屏幕")
+                case .idle, .waiting, .connected: break
+                }
+                add("唤醒 \(peer.name)", #selector(wakePeer))
+            }
         }
         if let offer = model.access.control.offer {
             add("控制对端\(offer.surface.title)…", #selector(controlLogin))
@@ -302,7 +325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         add("色温与亮度同步…", #selector(openColorSync))
         add("登录与唤醒…", #selector(openAccess))
         menu.addItem(.separator())
-        add("退出 DeskBlend", #selector(quit), key: "q")
+        add("退出 DeskBlend", #selector(quit), key: model.quitOnCommandQ ? "q" : "")
     }
 
     @objc private func openConnection() { model.page = .connection; showWindow() }
@@ -311,7 +334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     @objc private func openExchange() { model.page = .exchange; showWindow() }
     @objc private func openAccess() { model.page = .access; showWindow() }
     @objc private func controlLogin() { model.showController() }
-    @objc private func wakePeer() { model.wakePeer(); openAccess() }
+    @objc private func wakePeer() { model.wakePeer() }
     @objc private func cancelTransfer() {
         let files = model.exchange.files
         if let menuTransfer, files.waitingOffer == menuTransfer || files.active.contains(where: { $0.offer.id == menuTransfer }) {

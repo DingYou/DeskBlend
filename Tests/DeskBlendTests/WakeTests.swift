@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import LoginKit
 import Testing
@@ -8,6 +9,98 @@ private let remoteCard = WakeCard(ip: 0xc0a80132, mask: 0xffffff00, mac: Data([4
 private let nic = WakeInterface(name: "en8", card: localCard)
 
 @Suite struct WakeTests {
+    @Test @MainActor func menuWakeStaysInTheBackgroundAndReportsProgress() async throws {
+        let pair = try PairFixture(), desktop = Desktop()
+        defer { pair.stop(); desktop.cleanUp() }
+        let app = try desktop.app(pair.a)
+        defer { app.terminate() }
+        app.page = .input
+        let wake = app.access.wake
+        wake.interfaces = { [nic] }
+        var sends = 0
+        wake.send = { _ in sends += 1; return true }
+        try await pair.connect()
+        try await pair.pair()
+        try #require(pair.a.updateAccess { $0.remoteWake = WakeLease(cards: [remoteCard], received: Date()) })
+        pair.a.disconnectCurrent()
+        try await eventually { wake.canWake }
+
+        let delegate = AppDelegate(model: app)
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let title = "唤醒 Test-B"
+        func checkStatus(_ title: String) throws {
+            delegate.menuWillOpen(menu)
+            let item = try #require(menu.item(withTitle: title))
+            #expect(!item.isEnabled && item.action == nil)
+            #expect(menu.item(withTitle: "登录与唤醒…")?.isEnabled == true)
+        }
+
+        wake.request(now: 0)
+        try checkStatus("正在唤醒 Test-B…")
+        #expect(menu.item(withTitle: title) == nil)
+        wake.tick(now: 31)
+        try checkStatus("唤醒超时，30 秒内未收到响应")
+        let retry = try #require(menu.item(withTitle: title))
+        try #require(retry.isEnabled && retry.action != nil)
+        let windows = NSApplication.shared.windows.filter(\.isVisible)
+        menu.performActionForItem(at: menu.index(of: retry))
+        #expect(sends == 2 && wake.status == .waiting)
+        #expect(app.page == .input)
+        #expect(NSApplication.shared.windows.filter(\.isVisible) == windows)
+        try checkStatus("正在唤醒 Test-B…")
+        try await pair.connect()
+        try await eventually { wake.status == .connected }
+        delegate.menuWillOpen(menu)
+        #expect(menu.item(withTitle: "正在唤醒 Test-B…") == nil)
+        #expect(menu.item(withTitle: title) == nil)
+        #expect(app.page == .input)
+
+        // The same menu action can wake an online Mac's sleeping display.
+        wake.peerDisplay(true, now: app.now)
+        wake.request(now: app.now + 11)
+        wake.displayFailed()
+        try checkStatus("唤醒失败，未能点亮对端屏幕")
+        wake.peerDisplay(false, now: app.now + 12)
+        delegate.menuWillOpen(menu)
+        #expect(menu.item(withTitle: "唤醒失败，未能点亮对端屏幕") == nil)
+        // A later sleep starts a new opportunity, without the previous failure.
+        wake.peerDisplay(true, now: app.now + 60)
+        delegate.menuWillOpen(menu)
+        #expect(menu.item(withTitle: title)?.isEnabled == true)
+        #expect(menu.item(withTitle: "唤醒失败，未能点亮对端屏幕") == nil)
+        #expect(sends == 2)
+    }
+
+    @Test @MainActor func menuWakeShowsFailuresWithoutHidingRetry() async throws {
+        let pair = try PairFixture(), desktop = Desktop()
+        defer { pair.stop(); desktop.cleanUp() }
+        let app = try desktop.app(pair.a)
+        defer { app.terminate() }
+        let wake = app.access.wake
+        wake.send = { _ in false }
+        try await pair.connect()
+        try await pair.pair()
+        try #require(pair.a.updateAccess { $0.remoteWake = WakeLease(cards: [remoteCard], received: Date()) })
+        // The last display report can still say "asleep" after the Mac goes offline.
+        wake.peerDisplay(true, now: 0)
+        pair.a.disconnectCurrent()
+        try await eventually { wake.canWake }
+        let delegate = AppDelegate(model: app)
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        wake.interfaces = { [] }
+        wake.request(now: 0)
+        delegate.menuWillOpen(menu)
+        #expect(menu.item(withTitle: "唤醒失败，未找到匹配的局域网")?.isEnabled == false)
+        #expect(menu.item(withTitle: "唤醒 Test-B")?.isEnabled == true)
+        wake.interfaces = { [nic] }
+        wake.request(now: 11)
+        delegate.menuWillOpen(menu)
+        #expect(menu.item(withTitle: "唤醒失败，未能发送唤醒包")?.isEnabled == false)
+        #expect(menu.item(withTitle: "唤醒 Test-B")?.isEnabled == true)
+    }
+
     @Test func packetAndScope() throws {
         let routes = WakeNetwork.routes(cards: [remoteCard, remoteCard], interfaces: [nic], mode: .auto)
         let route = try #require(routes.first)

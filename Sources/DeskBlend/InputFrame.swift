@@ -1,3 +1,4 @@
+import Carbon.HIToolbox
 import CoreGraphics
 import Foundation
 
@@ -12,6 +13,20 @@ struct ScrollFrame: Equatable, Codable, Sendable {
     static let doubles: Set<UInt32> = [93, 94, 95, 175, 176, 177, 178]
     var fields: [UInt32: Double]
     var zoom = false
+
+    mutating func reverseMouseScroll(vertical: Bool, horizontal: Bool) {
+        // Skip precise scrolling, gesture phases, scroll counts and momentum.
+        let gestureFields: [UInt32] = [88, 99, 100, 123, 173]
+        guard !zoom, gestureFields.allSatisfy({ fields[$0, default: 0] == 0 }) else { return }
+        // Keep line, fixed-point, point, accelerated and raw deltas in sync without filling in missing fields.
+        if vertical {
+            for key in [11, 93, 96, 176, 178] as [UInt32] { fields[key]?.negate() }
+        }
+        if horizontal {
+            for key in [12, 94, 97, 175, 177] as [UInt32] { fields[key]?.negate() }
+        }
+    }
+
     var valid: Bool {
         fields.allSatisfy { key, value in
             guard value.isFinite else { return false }
@@ -40,6 +55,17 @@ struct InputFrame: Codable, Equatable, Sendable {
     let action: Action
     let flags: UInt64
     init(_ action: Action, flags: UInt64 = 0) { self.action = action; self.flags = flags }
+
+    private static let lockModifiers: CGEventFlags = [.maskControl, .maskCommand]
+    func isLockPress(repeated: Bool) -> Bool {
+        guard case .key(UInt16(kVK_ANSI_Q), .down, _, repeated) = action else { return false }
+        let modifiers: CGEventFlags = [.maskControl, .maskCommand, .maskShift, .maskAlternate, .maskSecondaryFn]
+        return CGEventFlags(rawValue: flags).intersection(modifiers) == Self.lockModifiers
+    }
+
+    static func lockShortcut(_ action: KeyAction) -> Self {
+        .init(.key(code: UInt16(kVK_ANSI_Q), action: action, keyboard: 0, repeated: false), flags: lockModifiers.rawValue)
+    }
 
     private static let mediaCodes: Set<UInt16> = [0, 1, 2, 3, 4, 5, 7, 10, 11, 12, 13, 14, 15,
                                                   16, 17, 18, 19, 20, 21, 22, 23, 25]

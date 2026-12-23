@@ -94,7 +94,7 @@ import Testing
     }
 
     @Test func sleepingPeerWithAnExistingOfferMustConfirmWake() {
-        for result in [WakeCoordinator.Status.connected, .failed, .timedOut, .idle] {
+        for result in [WakeCoordinator.Status.connected, .failed, .displayFailed, .timedOut, .idle] {
             var gate = LockEdge()
             let context = LockEdge.Context(pin: "p", layout: layout, application: 125, activity: 1)
             func sample(_ point: CGPoint, _ time: Double, _ progress: WakeCoordinator.Status) -> LockEdge.Action? {

@@ -46,10 +46,9 @@ enum SetupControl: Equatable {
             if case .remote(_, let pin, let mode) = origin {
                 guard grant.peer == pin, grant.mode == mode else { return .denied }
             }
-            let result = await operation(.revoke)
-            guard case .status(nil) = result else { return result == .denied ? .denied : .failed }
+            let confirmed = await operation(.status)
+            guard case .status(let current) = confirmed, current == grant else { return .failed }
         }
-        guard case .status(nil) = await operation(.status) else { return .failed }
         guard valid() else { return .cancelled }
         previous = grant
         return .cleared

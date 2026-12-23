@@ -53,6 +53,7 @@ final class WakeCoordinator {
         case timedOut = "30 秒内未重连，请检查供电和网络唤醒设置。"
         case noRoute = "没有匹配的局域网，请在同一本地 IPv4 子网重连一次。"
         case failed = "未能发送唤醒包，请检查本地网络权限。"
+        case displayFailed = "未能点亮对端屏幕。"
     }
     private let links: Connections
     private(set) var status: Status = .idle
@@ -134,6 +135,10 @@ final class WakeCoordinator {
     }
     func peerDisplay(_ sleeping: Bool, now: TimeInterval) {
         guard links.supportsAccess, permitted() else { return }
+        // A later sleep must not show a failure from the previous attempt.
+        if peerDisplaySleeping, !sleeping, status == .displayFailed || status == .timedOut {
+            status = .idle
+        }
         peerDisplaySleeping = sleeping
         if sleeping, let until = followUpUntil, until > now {
             followUpUntil = nil
@@ -146,7 +151,7 @@ final class WakeCoordinator {
         }
     }
     func displayFailed() {
-        if status == .waiting { status = .failed; deadline = nil }
+        if status == .waiting { status = .displayFailed; deadline = nil }
     }
     func announce() {
         guard links.supportsAccess else { return }

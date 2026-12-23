@@ -144,6 +144,14 @@ enum VisualCheck {
                 }
             }
             win.setContentSize(.init(width: 838, height: 622))
+            model.page = .input
+            model.quitOnCommandQ = true
+            model.lockAllMacs = true
+            model.reverseVerticalScroll = true
+            try await capture("shortcuts-small")
+            model.quitOnCommandQ = false
+            model.lockAllMacs = false
+            model.reverseVerticalScroll = false
             model.page = .permissions
             try await capture("permissions-pending-small")
             model.checkFreshPermissions = { Permissions(listen: true, post: true, targets: true, secure: false) }

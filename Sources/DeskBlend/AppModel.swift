@@ -85,6 +85,28 @@ final class AppModel {
     private(set) var nativeCheck = false
     private(set) var interfaces = LinkProbe(direct: [:], addresses: [:])
     var showLatency: Bool { didSet { defaults.set(showLatency, forKey: "showLatency"); onUpdate?() } }
+    var quitOnCommandQ: Bool {
+        didSet {
+            defaults.set(quitOnCommandQ, forKey: "quitOnCommandQ")
+            onQuitShortcutChanged?(quitOnCommandQ)
+        }
+    }
+    @ObservationIgnored var onQuitShortcutChanged: ((Bool) -> Void)?
+    var lockAllMacs: Bool {
+        didSet { desk.session.lockAllMacs = lockAllMacs; defaults.set(lockAllMacs, forKey: "lockAllMacs") }
+    }
+    var reverseVerticalScroll: Bool {
+        didSet {
+            desk.session.reverseVerticalScroll = reverseVerticalScroll
+            defaults.set(reverseVerticalScroll, forKey: "reverseVerticalScroll")
+        }
+    }
+    var reverseHorizontalScroll: Bool {
+        didSet {
+            desk.session.reverseHorizontalScroll = reverseHorizontalScroll
+            defaults.set(reverseHorizontalScroll, forKey: "reverseHorizontalScroll")
+        }
+    }
     var haptics: Bool {
         didSet { desk.session.haptics = haptics; defaults.set(haptics, forKey: "haptic") }
     }
@@ -127,6 +149,10 @@ final class AppModel {
         self.secureInput = secureInput
         mode = LinkMode.saved(in: defaults) ?? .auto
         showLatency = defaults.bool(forKey: "showLatency")
+        quitOnCommandQ = defaults.bool(forKey: "quitOnCommandQ")
+        lockAllMacs = defaults.bool(forKey: "lockAllMacs")
+        reverseVerticalScroll = defaults.bool(forKey: "reverseVerticalScroll")
+        reverseHorizontalScroll = defaults.bool(forKey: "reverseHorizontalScroll")
         haptics = defaults.bool(forKey: "haptic")
         resistance = max(0, min(60, defaults.object(forKey: "resistance") as? Double ?? 12))
         speed = max(0.5, min(2, defaults.object(forKey: "cursorSpeed") as? Double ?? 1))
@@ -195,6 +221,9 @@ final class AppModel {
             self.drag.cancel()
         }
         desk.session.haptics = haptics
+        desk.session.lockAllMacs = lockAllMacs
+        desk.session.reverseVerticalScroll = reverseVerticalScroll
+        desk.session.reverseHorizontalScroll = reverseHorizontalScroll
         desk.session.resistance = resistance
         desk.session.speed = speed
         // The session has already released the pointer and held inputs. A failed
@@ -618,7 +647,7 @@ final class AppModel {
         } catch {
             reopening = false
             if let previous { links.start(previous, mode: links.mode) }
-            notice = "无法自动重开。请按 ⌘Q 退出，再从原位置打开 DeskBlend。"
+            notice = "无法自动重开。请从菜单栏选择「退出 DeskBlend」，再从原位置打开。"
         }
     }
 

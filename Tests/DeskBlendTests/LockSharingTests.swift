@@ -51,6 +51,72 @@ import Testing
 }
 
 @Suite @MainActor struct LockSharingTests {
+    @Test(arguments: [false, true])
+    func lockShortcutUsesTheOriginatingMacEvenWhileDriving(lockBoth: Bool) async throws {
+        let pair = try PairFixture(), left = Desktop(), right = Desktop()
+        defer { pair.stop(); left.cleanUp(); right.cleanUp() }
+        let a = try left.app(pair.a), b = try right.app(pair.b)
+        defer { a.terminate(); b.terminate() }
+        a.desk.updateScreens(SessionFixture.desk.local)
+        b.desk.updateScreens(SessionFixture.desk.remote)
+        try await pair.connect()
+        try await pair.pair()
+        a.setSharing(true)
+        b.setSharing(true)
+        try await eventually { a.desk.session.enabled && b.desk.session.enabled }
+        a.desk.session.takeOver(now: a.now)
+        try await eventually { a.desk.session.role == .driving && b.desk.session.role == .receiving }
+        #expect(!a.lockAllMacs && !b.lockAllMacs)
+        a.lockAllMacs = lockBoth
+        b.lockAllMacs = !lockBoth
+        let down = InputFrame(.key(code: 12, action: .down, keyboard: 0, repeated: false), flags: 0x140000)
+        let up = InputFrame(.key(code: 12, action: .up, keyboard: 0, repeated: false), flags: 0x140000)
+        // Passing the physical event to macOS locks the source. No real event is posted in this test.
+        #expect(left.tap.consume(down, .zero) == !lockBoth)
+        #expect(left.tap.consume(up, .zero) == !lockBoth)
+        try await eventually { right.keyboard.frames.count >= 3 }
+        let keys = right.keyboard.frames.suffix(2)
+        #expect(keys.map(\.flags) == [0x140000, 0x140000])
+        #expect(keys.map(\.action) == [down.action, up.action])
+        #expect(left.keyboard.frames.isEmpty)
+        #expect(left.keyboard.parked == !lockBoth)
+    }
+
+    @Test func lockAllStaysLocalToTheSettingAndNeverQueuesAnOfflinePress() async throws {
+        let pair = try PairFixture(), left = Desktop(), right = Desktop()
+        defer { pair.stop(); left.cleanUp(); right.cleanUp() }
+        let first = try right.app(pair.b)
+        first.lockAllMacs = true
+        first.terminate()
+        let a = try left.app(pair.a), b = try right.app(pair.b)
+        defer { a.terminate(); b.terminate() }
+        a.desk.updateScreens(SessionFixture.desk.local)
+        b.desk.updateScreens(SessionFixture.desk.remote)
+        try await pair.addAgain()
+        try await pair.pair()
+        #expect(!a.lockAllMacs && b.lockAllMacs && !b.quitOnCommandQ)
+        a.setSharing(true)
+        b.setSharing(true)
+        func ready() -> Bool {
+            a.desk.session.keyboard.state != nil && b.desk.session.keyboard.state != nil
+        }
+        try await eventually { ready() }
+        let key = InputFrame(.key(code: 12, action: .down, keyboard: 40, repeated: false), flags: 0x140000)
+        b.reportedLock(true)
+        try await eventually { !a.desk.session.enabled }
+        b.reportedLock(false)
+        try await eventually { ready() }
+        #expect(left.keyboard.frames.isEmpty)
+        pair.b.disconnectCurrent()
+        try await eventually { pair.a.online == nil && pair.b.online == nil }
+        #expect(!right.tap.consume(key, .zero))
+        try await pair.connect()
+        try await eventually { ready() }
+        #expect(left.keyboard.frames.isEmpty)
+        #expect(!right.tap.consume(key, .zero))
+        try await eventually { left.keyboard.frames.count == 2 }
+    }
+
     @Test(arguments: [true, false]) func edgeSubmitWaitsForDesktopAndRespectsCancellation(_ cancel: Bool) async throws {
         let pair = try PairFixture(), left = Desktop(), right = Desktop()
         defer { pair.stop(); left.cleanUp(); right.cleanUp() }

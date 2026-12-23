@@ -11,7 +11,7 @@ package protocol SetupSystem {
 
 package enum SetupResult: String, Codable, Sendable {
     case installed = "组件已安装。请检查接收端权限并单独授权对端。"
-    case updated = "登录服务已更新。请重新检查权限并为对端授权。"
+    case updated = "登录服务已更新，已核对的登录授权保持不变。请检查接收端权限。"
     case current = "登录服务已是相同构建，已有登录授权保持不变。"
     case reloaded = "已重新加载后台服务。"
     case removed = "已移除登录服务和独立登录授权。主应用、普通配对、锁屏设置均保留。"
@@ -45,14 +45,25 @@ package struct PersonalInstaller {
     private func reload(wasLoaded: Bool) throws {
         do {
             if wasLoaded { try system.stop() }
-            try system.start()
-            guard try system.loaded() else { throw SetupError.system }
+            try startAndWait()
         } catch {
             // A failed bootstrap must not strand a previously registered job.
             // The files and service key are unchanged, so one restore attempt is safe.
-            if wasLoaded, (try? system.loaded()) == false { try? system.start() }
+            if wasLoaded, (try? system.loaded()) == false { try? startAndWait() }
             throw error
         }
+    }
+
+    /// launchd may acknowledge bootstrap before the service appears in its
+    /// system-domain registry. Keep the bounded wait here so every setup
+    /// implementation gets the same post-start contract.
+    private func startAndWait() throws {
+        try system.start()
+        for _ in 0..<50 {
+            if try system.loaded() { return }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        guard try system.loaded() else { throw SetupError.system }
     }
 
     /// Re-check the confirmed state inside the transaction lock, before
@@ -77,7 +88,7 @@ package struct PersonalInstaller {
                 try reload(wasLoaded: loaded)
                 return .reloaded
             }
-            if !loaded { try system.start() }
+            if !loaded { try startAndWait() }
             return .current
         }
         let staged = tx.appendingPathComponent("incoming")
@@ -116,8 +127,8 @@ package struct PersonalInstaller {
                     throw SetupError.changed
                 }
                 starting = true
-                try system.start()
-                guard try system.loaded() else { throw UpgradeFailure(.oldService) }
+                do { try startAndWait() }
+                catch { throw UpgradeFailure(.oldService) }
                 try upgrade.confirm(.retire)
                 try system.stop()
                 guard try !system.loaded(), paths.loadPins() == pins, paths.matchesJobs(),
@@ -131,7 +142,7 @@ package struct PersonalInstaller {
                     try move(file, tx.appendingPathComponent("old-" + file.lastPathComponent))
                 }
             }
-            // Never repeat a service-owned revocation with the installer's identity.
+            // Never delete a service-owned authorization during an upgrade.
             if upgrade == nil { try system.retire() }
             guard let payload else { return .removed }
             try move(staged, paths.directory)
@@ -140,11 +151,11 @@ package struct PersonalInstaller {
             guard let new = try inspect(), new.complete, new.pins == payload.pins else { throw SetupError.package }
             stage = .startup
             starting = true
-            try system.start()
-            guard try system.loaded() else { throw SetupError.system }
+            try startAndWait()
             return old == nil ? .installed : .updated
         } catch {
-            // Authorization is never recreated automatically, even on rollback.
+            // Authorization is stored in the fixed system keychain service and
+            // is kept through a validated upgrade. Rollback never recreates it.
             do {
                 if starting, try system.loaded() { try system.stop() }
                 for (original, destination) in moves.reversed() {
@@ -153,8 +164,8 @@ package struct PersonalInstaller {
                     }
                 }
                 if stopped {
-                    try system.start()
-                    guard try system.loaded() else { throw SetupError.recovery }
+                    do { try startAndWait() }
+                    catch { throw SetupError.recovery }
                 }
             } catch {
                 retain = true

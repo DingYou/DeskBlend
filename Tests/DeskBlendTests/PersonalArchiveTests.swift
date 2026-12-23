@@ -86,26 +86,24 @@ private enum Archive {
         let admin = LoginCaller.manager(uid: getuid())
         guard case .status(.some) = broker.handle(.grant(String(repeating: "d", count: 64), .auto), from: admin)
         else { Issue.record("Missing original grant"); return }
-        f.jobs.failRetirement = true
+        let initial = store.value
         var failOnce = true
         let migration = UpgradeTransaction(exchange: { step in
             if step == .prepare { return .ready }
             try #require(f.paths.loadPins() == plan.transitionPins && f.paths.matchesComponents(old.pins))
             try #require(f.jobs.active && f.paths.matchesJobs())
-            if case .status(.some) = broker.handle(.status, from: admin) {
-                try #require(broker.handle(.revoke, from: admin) == .status(nil))
-            }
+            try #require(broker.handle(.status, from: admin) == .status(initial?.profile))
             if failOnce { f.jobs.failedStarts = 1; failOnce = false }
-            return broker.handle(.status, from: admin) == .status(nil) ? .cleared : .failed
+            return .cleared
         }, verify: {
-            try #require(!f.jobs.active && store.value == nil)
+            try #require(!f.jobs.active && store.value == initial)
         })
         let installer = PersonalInstaller(paths: f.paths, system: f.jobs, upgrade: migration)
         #expect(throws: UpgradeFailure(.startup, restored: true)) {
             try installer.apply(.upgrade, payload: next, confirmed: plan)
         }
         try #require(try inventory.plan(for: next.identity) == plan)
-        #expect(f.jobs.active && store.value == nil && f.paths.matchesComponents(old.pins))
+        #expect(f.jobs.active && store.value == initial && f.paths.matchesComponents(old.pins))
         #expect(try installer.apply(.upgrade, payload: next, confirmed: plan) == .updated)
         #expect(f.paths.loadPins() == next.pins && f.paths.matchesComponents(next.pins) && f.jobs.active)
         #expect(try inventory.plan(for: next.identity).primary == nil)

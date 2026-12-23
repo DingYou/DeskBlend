@@ -31,6 +31,7 @@ package struct UpgradeFailure: Error, LocalizedError, Equatable, Codable, Sendab
         case verify = "复核授权是否已清除"
         case owner = "核对原授权管理员"
         case oldService = "连接原登录服务"
+        // Kept as the wire-compatible stage name for older failure replies.
         case revoke = "由原服务撤销授权"
         case handoff = "核对升级会话"
         case replacement = "替换后台组件"

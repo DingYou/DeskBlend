@@ -85,7 +85,7 @@ import Testing
         #expect(throws: UpgradeFailure.self) { try peer.verifyInstaller(payload.identity) }
     }
 
-    @Test @MainActor func transitionOnlyRevokesForOriginalAdministratorAndLiveSession() async throws {
+    @Test @MainActor func transitionValidatesOriginalAdministratorAndLiveSession() async throws {
         let owner = LoginCaller.manager(uid: getuid())
         let pin = String(repeating: "a", count: 64)
         let store = ScratchLoginStore(), broker = LoginAuthority(store: store)
@@ -120,8 +120,9 @@ import Testing
         let good = session()
         #expect(await good.handle(.prepare, using: nil) == .ready)
         #expect(await good.handle(.retire) { broker.handle($0, from: owner) } == .cleared)
-        #expect(store.value == nil && good.previous?.peer == pin)
+        #expect(store.value != nil && good.previous?.peer == pin)
         #expect(await good.handle(.retire) { broker.handle($0, from: owner) } == .cancelled)
+        #expect(broker.handle(.revoke, from: owner) == .status(nil))
         let empty = session()
         #expect(await empty.handle(.prepare, using: nil) == .ready)
         #expect(await empty.handle(.retire) { broker.handle($0, from: owner) } == .cleared)
@@ -131,7 +132,7 @@ import Testing
     enum Outcome: CaseIterable { case authorized, empty, denied, disconnected, stillPresent, startFails }
 
     @Test(.serialized, arguments: Outcome.allCases)
-    func verifiedServiceRetiresBeforeReplacement(_ outcome: Outcome) throws {
+    func verifiedServiceValidatesBeforeReplacement(_ outcome: Outcome) throws {
         let f = try SetupFixture()
         let old = try f.payload(16).0, next = try f.payload(19).0
         _ = try f.installer.apply(old)
@@ -142,7 +143,7 @@ import Testing
             guard case .status(.some) = original.handle(.grant(String(repeating: "e", count: 64), .auto), from: owner)
             else { Issue.record("Missing initial enrollment"); return }
         }
-        f.jobs.failRetirement = true  // The setup process may not delete a service-owned item.
+        let initial = store.value
         var steps = [UpgradeStep]()
         let migration = UpgradeTransaction(exchange: { step in
             steps.append(step)
@@ -153,23 +154,20 @@ import Testing
             try #require(f.paths.loadPins() == plan.transitionPins && f.jobs.active)
             #expect(f.paths.matchesComponents(old.pins) && f.paths.matchesJobs())
             if outcome == .denied { return .denied }
-            if outcome != .stillPresent && outcome != .empty {
-                guard case .status(nil) = original.handle(.revoke, from: owner) else { return .failed }
-            }
             if outcome == .startFails { f.jobs.failedStarts = 1 }
             return .cleared
         }, verify: {
             #expect(!f.jobs.active)
-            if store.value != nil { throw UpgradeFailure(.verify) }
+            try #require(store.value == initial)
         })
         let installer = PersonalInstaller(paths: f.paths, system: f.jobs, upgrade: migration)
-        if outcome == .authorized || outcome == .empty {
+        if outcome == .authorized || outcome == .empty || outcome == .stillPresent {
             #expect(try installer.apply(.upgrade, payload: next, confirmed: plan) == .updated)
-            #expect(f.paths.loadPins() == next.pins && store.value == nil)
+            #expect(f.paths.loadPins() == next.pins && store.value == initial)
         } else {
             #expect(throws: UpgradeFailure.self) { try installer.apply(.upgrade, payload: next, confirmed: plan) }
             #expect(f.paths.loadPins() == old.pins && f.paths.matchesComponents(old.pins))
-            #expect((store.value == nil) == (outcome == .startFails))
+            #expect(store.value == initial)
         }
         #expect(steps == (outcome == .disconnected ? [.prepare] : [.prepare, .retire]))
         #expect(f.jobs.active && f.paths.matchesJobs())
@@ -233,10 +231,7 @@ import Testing
         #expect(b.sharing && b.inputRequested && receiver.role == .receiving && b.exchangeChoice == both)
         #expect(b.exchange.link.local == both && pair.b.trusted != nil)
     }
-    enum Completion: CaseIterable { case renew, none, stale, stop, lock, disconnect, pending, offline, changed, lateGrant }
-
-    @Test(.serialized, arguments: Completion.allCases)
-    @MainActor func upgradeRequiresFreshConsentForBothFirstGrantAndRenewal(_ end: Completion) async throws {
+    @Test @MainActor func upgradeRetainsMatchingGrantAfterServiceReplacement() async throws {
         let (f, next) = try await SetupFixture.prepared { f in
             _ = try f.installer.apply(f.payload(16).0)
             return try f.payload(19).0
@@ -254,103 +249,42 @@ import Testing
         let sender = a.desk.session, receiver = b.desk.session, login = b.access.login
         a.setSharing(true)
         b.setSharing(true)
-        func enter() async throws {
-            try await eventually { sender.enabled && receiver.enabled }
-            sender.takeOver(now: a.now)
-            try await eventually { sender.role == .driving && receiver.role == .receiving }
-        }
-        try await enter()
+        try await eventually { sender.enabled && receiver.enabled }
+        sender.takeOver(now: a.now)
+        try await eventually { sender.role == .driving && receiver.role == .receiving }
         let pin = try #require(pair.b.trusted?.pin)
         let store = ScratchLoginStore(), broker = LoginAuthority(store: store)
         let admin = LoginCaller.manager(uid: getuid())
-        if end != .none {
-            guard case .status(let grant?) = broker.handle(.grant(pin, .auto), from: admin)
-            else { Issue.record("Missing old enrollment"); return }
-            try #require(pair.b.updateAccess { $0.localLoginID = grant.id })
-        }
-        var pending = end == .pending, offline = end == .offline
-        var grants = 0, checks = 0
+        guard case .status(let grant?) = broker.handle(.grant(pin, .auto), from: admin)
+        else { Issue.record("Missing old enrollment"); return }
+        try #require(pair.b.updateAccess { $0.localLoginID = grant.id })
+        var upgraded = false
         login.inspect = {
             guard let state = try? inventory.plan(for: next.identity) else { return .init(personal: true, state: .damaged) }
-            return .personalInstallation(state, pending: pending)
+            return .personalInstallation(state)
         }
-        login.openPermissions = { _ in checks += 1 }
-        login.operation = { request in
-            if offline { return .unavailable }
-            if case .grant = request {
-                grants += 1
-                if end == .lateGrant { receiver.stop(now: b.now) }
-            }
-            return broker.handle(request, from: admin)
-        }
+        login.operation = { broker.handle($0, from: admin) }
         await login.refresh()
         let source = try #require(login.setupControl())
         try #require(login.canManage(.upgrade))
-        var prompts = 0
+        let migration = UpgradeTransaction(exchange: { step in step == .prepare ? .ready : .cleared }, verify: {})
+        let installer = PersonalInstaller(paths: f.paths, system: f.jobs, upgrade: migration)
         login.executeSetup = { action, confirmed in
-            prompts += 1
             let transfer = try #require(login.upgrade)
             try #require(await transfer.handle(.prepare, using: nil) == .ready)
-            switch end {
-            case .stop: b.setSharing(false)
-            case .lock: right.console = .locked; b.updateConsole()
-            case .disconnect:
-                pair.a.disconnectCurrent()
-                try await eventually { !sender.enabled && !receiver.enabled }
-                try await pair.connect()
-                try await enter()
-                #expect(login.setupControl() != source)
-            default: break
-            }
             let result = await transfer.handle(.retire) { broker.handle($0, from: admin) }
-            if result == .cancelled { throw UpgradeFailure(.handoff) }
-            try #require(result == .cleared && store.value == nil)
-            return try f.installer.apply(action, payload: next, confirmed: confirmed)
-        }
-        await login.manage(.uninstall, confirmed: plan)
-        await login.manage(.upgrade, confirmed: plan)
-        #expect(prompts == 0)
-        if end == .stale {
-            sender.stop(now: a.now)
-            try await eventually { receiver.role == .local }
-            try await enter()
+            try #require(result == .cleared && store.value?.profile == grant)
+            #expect(transfer.previous == grant)
+            let installed = try installer.apply(action, payload: next, confirmed: confirmed)
+            upgraded = true
+            return installed
         }
         await login.manage(.upgrade, confirmed: plan, source: source)
-        #expect(prompts == (end == .stale ? 0 : 1))
-        #expect(grants == 0 && pair.b.trusted?.pin == pin)
-        if [.stale, .stop, .lock, .disconnect].contains(end) {
-            #expect(store.value != nil && f.paths.loadPins() == plan.installed?.pins && !login.canRenew)
-            if end == .stop { #expect(!b.sharing && !b.inputRequested) }
-            if end == .lock { #expect(!b.sharing && receiver.role == .local && !b.access.receiver.active) }
-            return
-        }
-        #expect(store.value == nil && b.sharing && receiver.role == .receiving && !login.enrolled)
-        if pending || offline {
-            #expect(login.issue != nil && !login.canRenew && login.setupNotice != SetupResult.updated.rawValue)
-            pending = false
-            offline = false
-            await login.refresh()
-        }
-        await login.checkPermissions()
-        #expect(checks == 1)
-        await login.enable()
-        #expect(grants == 0)
-        if end == .changed {
-            b.changeMode(.lan)
-            await login.enable(source: source)
-            #expect(grants == 0 && !login.canRenew && store.value == nil)
-            return
-        }
-        #expect(login.canRenew == (end != .none))
-        sender.stop(now: a.now)
-        try await eventually { receiver.role == .local }
-        try await enter()
-        await login.enable(source: source)
-        #expect(grants == 0 && store.value == nil)
-        await login.enable(source: login.setupControl())
-        #expect(grants == 1 && !login.canRenew)
-        if end == .lateGrant { #expect(store.value == nil && !login.enrolled) }
-        else { #expect(login.matching && login.profile?.peer == pin) }
+        #expect(upgraded)
+        #expect(f.paths.loadPins() == next.pins && f.jobs.active)
+        #expect(login.setupNotice == SetupResult.updated.rawValue)
+        #expect(store.value?.profile == grant && login.profile == grant && login.matching)
+        #expect(pair.b.trusted?.access?.localLoginID == grant.id && !login.canRenew)
     }
 }
 

@@ -4,6 +4,53 @@ import Testing
 @testable import DeskBlend
 
 @Suite @MainActor struct AppTests {
+    @Test func commandQClosesTheWindowByDefaultAndKeepsExplicitQuit() throws {
+        let desktop = Desktop()
+        defer { desktop.cleanUp() }
+        let app = try desktop.app(Connections(name: "Local", localTest: true))
+        defer { app.terminate() }
+        let main = AppDelegate.makeMainMenu(for: app)
+        let menu = try #require(main.items.first?.submenu)
+        let quit = try #require(menu.item(withTitle: "退出 DeskBlend"))
+        #expect(quit.action == #selector(NSApplication.terminate(_:)))
+        #expect(!quit.isHidden && quit.keyEquivalent.isEmpty)
+        let close = try #require(menu.items.first { $0.keyEquivalent == "q" })
+        try #require(close.action == #selector(NSWindow.performClose(_:)))
+        #expect(menu.items.first { $0.keyEquivalent == "w" }?.action == close.action)
+
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 120, height: 80),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.orderFront(nil)
+        close.target = window
+        let key = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                                               timestamp: 1, windowNumber: window.windowNumber, context: nil,
+                                               characters: "q", charactersIgnoringModifiers: "q", isARepeat: false, keyCode: 12))
+        #expect(menu.performKeyEquivalent(with: key))
+        #expect(!window.isVisible)
+    }
+
+    @Test func commandQUpdatesImmediatelyAndOnRelaunch() throws {
+        let domain = "local.deskblend.shortcuts.\(UUID())"
+        let settings = try #require(UserDefaults(suiteName: domain))
+        defer { settings.removePersistentDomain(forName: domain) }
+        let app = AppModel(defaults: settings)
+        defer { app.terminate() }
+        let main = AppDelegate.makeMainMenu(for: app)
+        let menu = try #require(main.items.first?.submenu)
+        app.quitOnCommandQ = true
+        #expect(menu.items.filter { $0.keyEquivalent == "q" }.map(\.action) == [#selector(NSApplication.terminate(_:))])
+        #expect(menu.items.first { $0.keyEquivalent == "w" }?.action == #selector(NSWindow.performClose(_:)))
+        let reopened = AppModel(defaults: settings)
+        defer { reopened.terminate() }
+        let newMain = AppDelegate.makeMainMenu(for: reopened)
+        let newMenu = try #require(newMain.items.first?.submenu)
+        #expect(newMenu.item(withTitle: "退出 DeskBlend")?.keyEquivalent == "q")
+        reopened.quitOnCommandQ = false
+        #expect(newMenu.items.filter { $0.keyEquivalent == "q" }.map(\.action) == [#selector(NSWindow.performClose(_:))])
+    }
+
     @Test func freshGrantsOnlyChangeTheReopenHint() async throws {
         var live = Permissions(listen: false, post: false, targets: true, secure: false)
         let app = AppModel(readPermissions: { live })
@@ -178,7 +225,8 @@ import Testing
             throw CocoaError(.fileNoSuchFile)
         }, quit: { Issue.record("Quit without a replacement process") })
         #expect(!app.reopening)
-        #expect(app.notice?.contains("⌘Q") == true)
+        #expect(app.notice?.contains("退出 DeskBlend") == true)
+        #expect(app.notice?.contains("⌘Q") == false)
         try await eventually { pair.a.port != nil && pair.b.online == nil }
         pair.a.connectTest(port: try #require(pair.b.port))
         try await eventually { pair.a.online?.pin == peer && pair.b.online != nil }

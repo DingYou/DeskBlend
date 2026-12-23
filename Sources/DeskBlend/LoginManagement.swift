@@ -296,14 +296,29 @@ final class LoginManagement {
             return
         }
         let priorID = links.trusted?.access?.localLoginID
+        var priorGrant = profile
         let eligible = !retiring && !checkingMode
         busy = true
+        // An upgrade plan is reported before the normal enabled-state refresh
+        // can read the old broker. Query that broker once so the handoff can
+        // bind the original administrator, device and connection mode.
+        if action == .upgrade, priorGrant == nil, let operation = backend,
+           case .status(let current?) = await operation(.status) {
+            priorGrant = current
+            profile = current
+        }
         if action == .upgrade {
             let id = UUID()
             upgrade = ServiceUpgrade(id: id, origin: origin) { [weak self] in
                 guard let self else { return false }
-                return self.managing == .upgrade && self.upgrade?.id == id && self.permitted() &&
-                    self.setupControl() == origin
+                guard self.managing == .upgrade, self.upgrade?.id == id, self.permitted(),
+                      self.setupControl() == origin else { return false }
+                guard let priorGrant else { return priorID == nil }
+                return priorGrant.owner == getuid() &&
+                    priorGrant.id == priorID &&
+                    priorGrant.peer == self.links.trusted?.pin &&
+                    priorGrant.mode == self.links.mode &&
+                    !self.modeChanged(for: priorGrant)
             }
         }
         managementOrigin = origin
@@ -336,26 +351,25 @@ final class LoginManagement {
         busy = false
         if result == .installed || result == .updated || result == .removed {
             renewal = nil
-            if result == .updated, eligible, !retiring, !checkingMode,
-               let prior = upgrade?.previous, prior.owner == getuid(), prior.id == priorID,
-               prior.peer == links.trusted?.pin, prior.mode == links.mode, !modeChanged(for: prior) {
-                renewal = (prior.peer, prior.mode, confirmed.identity)
-            }
-            profile = nil
+            let retainedGrant: LoginProfile? = if result == .updated, eligible, !retiring, !checkingMode,
+                let prior = upgrade?.previous,
+                prior.owner == getuid(), prior.id == priorID,
+                prior.peer == links.trusted?.pin, prior.mode == links.mode,
+                !modeChanged(for: prior) { prior } else { nil }
+            profile = retainedGrant
             diagnosis = nil
             diagnosisFailed = false
             retirement(false)
-            links.clearLocalLoginID()
+            if retainedGrant == nil { links.clearLocalLoginID() }
             announce()
         }
         await refresh()
         let expected = action == .uninstall ? setupPlan?.primary == .install :
             setupPlan?.installed?.pins == confirmed.identity.pins && setupPlan?.installed?.complete == true
         guard permitted(), expected else { issue = SetupError.interrupted.localizedDescription; return }
-        if action == .upgrade && (installation != .enabled || agentPending || profile != nil) {
+        if action == .upgrade && (installation != .enabled || agentPending) {
             setupNotice = "后台组件已更新。"
             if installation == .pending || agentPending { issue = "请批准后台项目，刷新后再检查接收端权限。" }
-            else if profile != nil { renewal = nil; issue = "登录授权状态异常，请核对并撤销。" }
             else if issue == nil { issue = "尚未确认新服务连接，请检查后台项目并刷新。" }
             return
         }

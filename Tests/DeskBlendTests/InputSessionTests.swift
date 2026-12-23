@@ -101,6 +101,166 @@ final class SessionFixture {
     private let right = InputFrame(.move(delta: .init(x: 12, y: 0), drag: nil, pressure: 0))
     private let left = InputFrame(.move(delta: .init(x: -12, y: 0), drag: nil, pressure: 0))
 
+    private let lockKey = InputFrame(.key(code: 12, action: .down, keyboard: 40, repeated: false), flags: 0x140000)
+
+    @Test func mouseWheelReversesEveryDeltaForOnlyTheSelectedAxes() {
+        let f = SessionFixture()
+        let wheel = InputFrame(.wheel(.init(fields: [
+            11: 2, 12: -1, 13: 3, 93: 1.5, 94: -0.25, 95: 3, 96: 15, 97: -2, 98: 30,
+            137: 1, 175: -3, 176: 4, 177: -5, 178: 6
+        ])), flags: 0x80000)
+        f.a.reverseVerticalScroll = true
+        #expect(!f.a.local(wheel, at: f.da.point, now: f.t))
+        #expect(f.fromA.isEmpty)
+        f.begin()
+        for y in [1.0, -1.0] {
+            for x in [1.0, -1.0] {
+                f.a.reverseVerticalScroll = y < 0
+                f.a.reverseHorizontalScroll = x < 0
+                f.send(wheel)
+                let expected: [UInt32: Double] = [
+                    11: 2 * y, 12: -x, 13: 3, 93: 1.5 * y, 94: -0.25 * x, 95: 3, 96: 15 * y, 97: -2 * x,
+                    98: 30, 137: 1, 175: -3 * x, 176: 4 * y, 177: -5 * x, 178: 6 * y
+                ]
+                #expect(f.db.frames.last == InputFrame(.wheel(.init(fields: expected)), flags: wheel.flags))
+            }
+        }
+    }
+
+    @Test func wheelReversalLeavesGesturesAndZoomIntact() {
+        let f = SessionFixture()
+        f.a.reverseVerticalScroll = true
+        f.a.reverseHorizontalScroll = true
+        f.begin()
+        for scroll in [
+            ScrollFrame(fields: [88: 1, 96: 10, 97: -20]),
+            ScrollFrame(fields: [11: 1, 99: 2]),
+            ScrollFrame(fields: [12: 1, 100: 1]),
+            ScrollFrame(fields: [96: 10, 123: 2]),
+            ScrollFrame(fields: [97: 10, 173: 4]),
+            ScrollFrame(fields: [88: 1, 99: 4]),
+            ScrollFrame(fields: [11: 1, 96: 10], zoom: true)
+        ] {
+            let frame = InputFrame(.wheel(scroll))
+            f.send(frame)
+            #expect(f.db.frames.last == frame)
+        }
+    }
+
+    @Test func localLockSendsOneFixedShortcutOnlyWhenBothAreReady() throws {
+        let f = SessionFixture()
+        #expect(!f.a.local(lockKey, at: .zero, now: f.t))
+        #expect(f.fromA.isEmpty)
+        f.a.lockAllMacs = true
+        f.b.lockAllMacs = true
+        let physical = InputFrame(lockKey.action, flags: 0x150009) // Caps Lock and left modifier bits
+        #expect(!f.a.local(physical, at: .zero, now: f.t))
+        let repeated = InputFrame(.key(code: 12, action: .down, keyboard: 40, repeated: true), flags: 0x140000)
+        _ = f.a.local(repeated, at: .zero, now: f.t)
+        _ = f.a.local(.init(.key(code: 12, action: .up, keyboard: 40, repeated: false)), at: .zero, now: f.t)
+        try #require(f.fromA.count == 1)
+        let request = try #require(f.fromA.first)
+        f.deliver()
+        f.b.receive(request, now: f.t)
+        #expect(f.fromB.isEmpty && f.da.frames.isEmpty)
+        #expect(f.db.frames.map(\.flags) == [0x140000, 0x140000])
+        for (i, frame) in f.db.frames.enumerated() {
+            let event = try #require(EventDelivery.build(frame, at: .zero, marker: 183))
+            #expect(event.type == (i == 0 ? .keyDown : .keyUp))
+            #expect(event.getIntegerValueField(.keyboardEventKeycode) == 12)
+            #expect(EventTap.isInjected(event, marker: 183))
+        }
+        f.a.configure(layout: SessionFixture.desk, enabled: false, now: f.t)
+        #expect(!f.a.local(lockKey, at: .zero, now: f.t))
+        #expect(f.fromA.isEmpty)
+    }
+
+    @Test func lockRequestsExpireAndCannotSurviveAChangeOfReadiness() throws {
+        let f = SessionFixture()
+        f.a.lockAllMacs = true
+        func request() throws -> InputCommand {
+            #expect(!f.a.local(lockKey, at: .zero, now: f.t))
+            try #require(f.fromA.count == 1)
+            return f.fromA.removeFirst()
+        }
+        f.b.receive(try request(), now: f.t, arrived: f.t - 2)
+        f.b.keyboard.allowed = { false }
+        f.b.receive(try request(), now: f.t)
+        f.b.keyboard.allowed = { true }
+        let stale = try request()
+        for ready in [false, true] {
+            f.a.configure(layout: SessionFixture.desk, enabled: ready, now: f.t)
+            f.b.configure(layout: SessionFixture.desk.mirrored(), enabled: ready, now: f.t)
+            f.deliver()
+        }
+        f.b.receive(stale, now: f.t)
+        #expect(f.db.frames.isEmpty)
+        f.b.receive(try request(), now: f.t)
+        #expect(f.db.frames.count == 2)
+    }
+
+    @Test func holdingSingleLockCannotAlsoLockTheSourceAfterThePeerLocks() {
+        let f = SessionFixture()
+        f.begin()
+        f.send(lockKey)
+        #expect(f.db.frames.last == lockKey)
+        f.b.configure(layout: SessionFixture.desk.mirrored(), enabled: false, now: f.t)
+        f.deliver()
+        f.a.configure(layout: SessionFixture.desk, enabled: false, now: f.t)
+        let repeated = InputFrame(.key(code: 12, action: .down, keyboard: 40, repeated: true), flags: 0x140000)
+        #expect(f.a.local(repeated, at: .zero, now: f.t))
+        #expect(!f.a.local(lockKey, at: .zero, now: f.t))
+    }
+
+    @Test func oldKeyboardHandshakeKeepsOrdinaryInputButFallsBackToLocalLock() throws {
+        enum LegacyCommand: Codable, Equatable {
+            case keyboardReady(UUID, readyDuration: TimeInterval)
+        }
+        let f = SessionFixture()
+        f.a.configure(layout: SessionFixture.desk, enabled: false, now: f.t)
+        f.a.configure(layout: SessionFixture.desk, enabled: true, now: f.t)
+        let hello = try #require(f.fromA.first)
+        let decoder = JSONDecoder(), encoder = JSONEncoder()
+        let legacy = try decoder.decode(LegacyCommand.self, from: encoder.encode(hello))
+        guard case .keyboardReady(let local, _, _) = hello else { Issue.record("Missing keyboard session"); return }
+        #expect(legacy == .keyboardReady(local, readyDuration: 0))
+        f.fromA.removeAll()
+        let old = LegacyCommand.keyboardReady(UUID(), readyDuration: 0)
+        f.a.receive(try decoder.decode(InputCommand.self, from: encoder.encode(old)), now: f.t)
+        f.a.lockAllMacs = true
+        f.begin()
+        f.send(key)
+        #expect(f.db.frames.last == key)
+        #expect(!f.a.local(lockKey, at: .zero, now: f.t))
+        #expect(f.a.role == .local)
+        #expect(f.fromA.allSatisfy { if case .stop = $0 { true } else { false } })
+        f.a.receive(.lockScreen(local, 1), now: f.t)
+        #expect(f.da.frames.isEmpty)
+    }
+
+    @Test func onlyControlCommandQStopsDrivingAndReleasesForwardedModifiers() {
+        let f = SessionFixture()
+        f.a.lockAllMacs = true
+        f.begin()
+        for flags: UInt64 in [0x100000, 0x40000, 0x160000, 0x1c0000, 0x940000] {
+            let other = InputFrame(lockKey.action, flags: flags)
+            f.send(other)
+            #expect(f.db.frames.last == other)
+            f.send(.init(.key(code: 12, action: .up, keyboard: 40, repeated: false), flags: flags))
+        }
+        f.send(.init(.key(code: 59, action: .flags, keyboard: 40, repeated: false), flags: 0x40001))
+        f.send(.init(.key(code: 55, action: .flags, keyboard: 40, repeated: false), flags: 0x140009))
+        let before = f.db.frames.count
+        #expect(!f.a.local(lockKey, at: .zero, now: f.t))
+        f.deliver()
+        #expect(f.a.role == .local && f.b.role == .local && !f.da.parked)
+        let sent = f.db.frames.dropFirst(before)
+        #expect(sent.map(\.flags) == [0, 0, 0x140000, 0x140000])
+        var ledger = InputLedger()
+        for frame in f.db.frames { ledger.apply(frame) }
+        #expect(ledger.neutral)
+    }
+
     @Test func localUntilTakeoverAcknowledged() {
         let f = SessionFixture()
         f.a.takeOver(now: f.t)

@@ -39,6 +39,9 @@ final class KeyboardSync {
     private var local: UUID?
     private var peer: UUID?
     private var version: UInt64 = 0
+    private var supportsLock = false
+    private var sentLocks: UInt64 = 0
+    private var receivedLocks: UInt64 = 0
     private var readyDuration: TimeInterval = 0
     private var observed: KeyboardState?
     private var nextRead: TimeInterval = 0
@@ -52,24 +55,42 @@ final class KeyboardSync {
         local = enabled ? UUID() : nil
         peer = nil
         version = 0
+        supportsLock = false
+        sentLocks = 0
+        receivedLocks = 0
         self.readyDuration = readyDuration
         state = nil
         observed = nil
         nextRead = 0
         settleUntil = nil
         returning = nil
-        if let local { send(.keyboardReady(local, readyDuration: readyDuration)) }
+        if let local { send(.keyboardReady(local, readyDuration: readyDuration, lockShortcut: 1)) }
     }
 
-    func connect(_ id: UUID, readyDuration other: TimeInterval) {
+    func connect(_ id: UUID, readyDuration other: TimeInterval, lockShortcut: Int?) {
         guard let local, id != local, peer == nil, other.isFinite, other >= 0 else { return }
         peer = id
+        supportsLock = lockShortcut == 1
         guard allowed(), let current = device.readKeyboard() else { return }
         observed = current
         state = current
         // Bootstrap from the Mac that most recently enabled or resumed sharing.
         // Compare elapsed times once, never device IDs or wall clocks.
         if readyDuration < other { publish(current) }
+    }
+
+    // Lock requests belong to the current bilateral keyboard session, even without a pointer handoff.
+    func requestLock() -> Bool {
+        guard let peer, supportsLock, allowed() else { return false }
+        sentLocks += 1
+        send(.lockScreen(peer, sentLocks))
+        return true
+    }
+
+    func acceptLock(_ id: UUID, sequence: UInt64) -> Bool {
+        guard local == id, supportsLock, sequence > receivedLocks, allowed() else { return false }
+        receivedLocks = sequence
+        return true
     }
 
     private func publish(_ value: KeyboardState) {

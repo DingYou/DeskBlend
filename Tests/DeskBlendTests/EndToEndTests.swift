@@ -4,6 +4,61 @@ import Testing
 @testable import DeskBlend
 
 @Suite @MainActor struct EndToEndTests {
+    @Test func mouseWheelUsesOnlyTheControllingMacSettings() async throws {
+        let pair = try PairFixture(), left = Desktop(), right = Desktop()
+        defer { pair.stop(); left.cleanUp(); right.cleanUp() }
+        let first = try left.app(pair.a)
+        #expect(!first.reverseVerticalScroll && !first.reverseHorizontalScroll)
+        first.reverseVerticalScroll = true
+        first.terminate()
+        let second = try right.app(pair.b)
+        second.reverseHorizontalScroll = true
+        second.terminate()
+        let a = try left.app(pair.a), b = try right.app(pair.b)
+        defer { a.terminate(); b.terminate() }
+        #expect(a.reverseVerticalScroll && !a.reverseHorizontalScroll)
+        #expect(!b.reverseVerticalScroll && b.reverseHorizontalScroll)
+        a.desk.updateScreens(SessionFixture.desk.local)
+        b.desk.updateScreens(SessionFixture.desk.remote)
+        try await pair.addAgain()
+        try await pair.pair()
+        a.setSharing(true)
+        b.setSharing(true)
+        try await eventually { a.desk.session.enabled && b.desk.session.enabled }
+
+        for (source, receiver, tap, target, vertical) in [
+            (a, b, left.tap, right.keyboard, true), (b, a, right.tap, left.keyboard, false)
+        ] {
+            source.desk.session.takeOver(now: source.now)
+            try await eventually { source.desk.session.role == .driving && receiver.desk.session.role == .receiving }
+            let ticks: [Int32] = [1, 2, -3, -1]
+            let offset = target.frames.count
+            for tick in ticks {
+                let event = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2,
+                                                 wheel1: tick, wheel2: -2 * tick, wheel3: 0))
+                event.flags = []
+                let input = try #require(InputFrame.capture(event))
+                #expect(tap.consume(input, .zero))
+            }
+            try await eventually { target.frames.count == offset + ticks.count }
+            for (tick, frame) in zip(ticks, target.frames.suffix(ticks.count)) {
+                let cg = try #require(EventDelivery.build(frame, at: target.point, marker: 904))
+                let event = try #require(NSEvent(cgEvent: cg))
+                #expect(event.scrollingDeltaY == CGFloat(vertical ? -tick : tick))
+                #expect(event.scrollingDeltaX == CGFloat(vertical ? -2 * tick : 2 * tick))
+                #expect(!event.hasPreciseScrollingDeltas)
+            }
+            source.reverseVerticalScroll = false
+            source.reverseHorizontalScroll = false
+            let normal = InputFrame(.wheel(.init(fields: [11: 1, 12: -2])))
+            #expect(tap.consume(normal, .zero))
+            try await eventually { target.frames.last == normal }
+            source.desk.session.stop(now: source.now)
+            try await eventually { a.desk.session.role == .local && b.desk.session.role == .local }
+            #expect(!tap.consume(normal, .zero))
+        }
+    }
+
     @Test func gesturesOverBothDirectionsAndDisplayChanges() async throws {
         let f = try PairFixture()
         let idA = "local.deskblend.swap.a.\(UUID())", idB = "local.deskblend.swap.b.\(UUID())"

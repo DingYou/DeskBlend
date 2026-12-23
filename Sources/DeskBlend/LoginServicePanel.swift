@@ -172,7 +172,7 @@ struct LoginServicePanel: View {
         case .missing: return "日常共享、锁屏和唤醒无需安装。安装后还需单独授权对端。"
         case .upgrade:
             let target = login.setupPlan?.identity.version ?? Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
-            return "可直接升级至 \(target ?? "当前版本")，不用打开旧应用。升级后请检查接收端权限并重新授权。"
+            return "可直接升级至 \(target ?? "当前版本")，不用打开旧应用。升级会核对原管理员、设备和连接模式，核对通过后保留登录授权。"
         case .repair: return "组件与当前版本不一致。修复后需要重新授权对端。"
         case .unavailable: return "可尝试重新加载服务。若仍无响应，请检查系统后台项目。"
         default: return jobGuide
@@ -231,7 +231,7 @@ struct LoginServicePanel: View {
         case .manage(let action, let plan, _):
             switch action {
             case .install: "系统将验证管理员身份，为本机安装登录服务和接收端。安装后仍需单独授权设备。"
-            case .upgrade: "将后台组件从 \(plan.installed?.version ?? "原版本") 升级至 \(plan.identity.version)。系统批准后由原服务撤销旧登录授权，普通配对保留。升级后需要单独确认授权。"
+            case .upgrade: "将后台组件从 \(plan.installed?.version ?? "原版本") 升级至 \(plan.identity.version)。系统批准后由原服务核对原管理员、设备和连接模式，匹配时保留登录授权。"
             case .repair where plan.primary != nil:
                 "将重新安装已核对的组件，旧登录授权会撤销。普通配对和锁屏偏好保留。"
             case .repair where login.retiring:

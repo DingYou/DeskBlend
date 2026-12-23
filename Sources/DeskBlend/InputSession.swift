@@ -39,8 +39,9 @@ enum InputRole: String {
 }
 
 enum InputCommand: Codable, Equatable, Sendable {
-    case keyboardReady(UUID, readyDuration: TimeInterval)
+    case keyboardReady(UUID, readyDuration: TimeInterval, lockShortcut: Int? = nil)
     case keyboard(UUID, UInt64, KeyboardState)
+    case lockScreen(UUID, UInt64)
     case request(UUID, CGPoint, files: FileOffer? = nil)
     case accepted(UUID)
     case start(UUID)
@@ -51,7 +52,7 @@ enum InputCommand: Codable, Equatable, Sendable {
 
     var id: UUID {
         switch self {
-        case .keyboardReady(let id, _), .keyboard(let id, _, _): id
+        case .keyboardReady(let id, _, _), .keyboard(let id, _, _), .lockScreen(let id, _): id
         case .request(let id, _, _), .accepted(let id), .start(let id), .pulse(let id),
              .feedback(let id), .stop(let id, _, _), .event(let id, _, _): id
         }
@@ -122,6 +123,9 @@ final class InputSession {
     }
     var resistance: CGFloat = 12
     var haptics = false
+    var lockAllMacs = false
+    var reverseVerticalScroll = false
+    var reverseHorizontalScroll = false
     var speed: Double = 1
     @ObservationIgnored var send: (InputCommand) -> Void = { _ in }
     @ObservationIgnored var onProblem: (String) -> Void = { _ in }
@@ -196,9 +200,11 @@ final class InputSession {
         send(.request(id, point, files: files))
     }
 
-    /// Returns true only when the physical event belongs to a live remote owner.
+    /// Return true to suppress the physical event on this Mac.
     func local(_ frame: InputFrame, at point: CGPoint, now: TimeInterval, captured: TimeInterval? = nil) -> Bool {
         guard localCapture else { return false }
+        // A remote lock can return control before the user releases Q.
+        if frame.isLockPress(repeated: true) { return true }
         if case .media(let code, let down, let repeated) = frame.action,
            code == UInt16(NX_KEYTYPE_BRIGHTNESS_UP) || code == UInt16(NX_KEYTYPE_BRIGHTNESS_DOWN) {
             if !down, localBrightnessKeys.remove(code) != nil { return false }
@@ -210,6 +216,12 @@ final class InputSession {
         }
         guard enabled, let layout, frame.valid else { return false }
         expireIfNeeded(now)
+        if lockAllMacs && frame.isLockPress(repeated: false) {
+            // Release any forwarded modifiers, then let macOS handle the physical shortcut locally.
+            if role != .local || incoming != nil { stop(now: now) }
+            if !keyboard.requestLock() { onProblem("对端暂不支持联动锁屏或输入共享未就绪，本次仅锁本机。") }
+            return false
+        }
         if incoming != nil, role == .local {
             if case .move = frame.action { position = point }
             if case .button = frame.action { position = point }
@@ -218,7 +230,7 @@ final class InputSession {
         }
         if role == .driving, let activeID {
             let current = keyboard.state ?? KeyboardState(ascii: true, capsLock: false)
-            guard let frame = current.forwarding(frame) else { return true }
+            guard var frame = current.forwarding(frame) else { return true }
             if case .move = frame.action, !holdPointer(now: now) { return true }
             if case .button(0, let down, _, _) = frame.action { primaryHeld = down }
             if outgoing != nil {
@@ -228,6 +240,10 @@ final class InputSession {
                 case .key(53, .down, _, _): stop(now: now); return true
                 default: return true
                 }
+            }
+            if case .wheel(var wheel) = frame.action, reverseVerticalScroll || reverseHorizontalScroll {
+                wheel.reverseMouseScroll(vertical: reverseVerticalScroll, horizontal: reverseHorizontalScroll)
+                frame = InputFrame(.wheel(wheel), flags: frame.flags)
             }
             counter &+= 1
             capturedAt = captured ?? now
@@ -290,12 +306,20 @@ final class InputSession {
             }
         }
         expireIfNeeded(now)
-        if case .keyboardReady(let peer, let duration) = command {
-            if enabled { keyboard.connect(peer, readyDuration: duration) }
+        if case .keyboardReady(let peer, let duration, let lockShortcut) = command {
+            if enabled { keyboard.connect(peer, readyDuration: duration, lockShortcut: lockShortcut) }
             return
         }
         if case .keyboard(let id, let version, let state) = command {
             if enabled { keyboard.receive(id, version: version, state: state, now: now) }
+            return
+        }
+        if case .lockScreen(let id, let sequence) = command {
+            guard enabled, now - arrival <= 0.85, keyboard.acceptLock(id, sequence: sequence) else { return }
+            if role != .local || incoming != nil { stop(now: now) }
+            let point = device.actual(position)
+            guard device.post(.lockShortcut(.down), at: point), device.post(.lockShortcut(.up), at: point)
+            else { onProblem("未能向本机投递锁屏快捷键。"); return }
             return
         }
         let id = command.id
@@ -319,7 +343,7 @@ final class InputSession {
         }
         guard enabled, let layout, activeID == id else { return }
         switch command {
-        case .request, .keyboardReady, .keyboard: break
+        case .request, .keyboardReady, .keyboard, .lockScreen: break
         case .accepted:
             guard role == .requesting, !awaitingPointer else { return }
             if outgoing != nil {

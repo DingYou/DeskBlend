@@ -65,7 +65,7 @@ enum Administrator {
         _ = umask(0o022)
         let jobs = SystemJobs()
         let migration = request.action == .upgrade
-            ? try UpgradeTransaction.authorized(request, verify: jobs.verifyRetired) : nil
+            ? try UpgradeTransaction.authorized(request, verify: jobs.verifyStopped) : nil
         let installer = PersonalInstaller(paths: .system, system: jobs, upgrade: migration)
         return try .success(installer.apply(request.action, payload: payload, confirmed: plan))
     }

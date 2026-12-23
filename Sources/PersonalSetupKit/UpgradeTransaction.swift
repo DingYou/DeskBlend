@@ -2,11 +2,14 @@ import Foundation
 import LoginKit
 
 package enum UpgradeStep: UInt8, Sendable { case prepare = 1, retire }
+// `cleared` is retained on the private wire for compatibility. It now means
+// that the old service validated its grant before it was stopped.
 package enum UpgradeResponse: UInt8, Sendable { case ready = 10, cleared, cancelled, denied, failed, unavailable }
 
 extension PersonalPlan {
     /// Only the confirmed controller changes during the handoff. Neither
-    /// background executable is replaced until the original service retires its grant.
+    /// background executable is replaced until the original service validates
+    /// its grant and is stopped.
     package var transitionPins: PersonalPins? {
         guard primary == .upgrade, let installed, installed.complete else { return nil }
         let pins = PersonalPins(controller: identity.pins.controller, daemon: installed.pins.daemon,
@@ -15,7 +18,8 @@ extension PersonalPlan {
     }
 }
 
-/// A client reply alone is never proof that the system record is gone.
+/// The privileged helper only advances after the old service validates its
+/// grant and the helper verifies that the old job has stopped.
 package struct UpgradeTransaction {
     private let exchange: (UpgradeStep) throws -> UpgradeResponse
     let verify: () throws -> Void

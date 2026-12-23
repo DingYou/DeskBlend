@@ -37,8 +37,9 @@ struct SystemJobs: SetupSystem {
         throw SetupError.system
     }
     func start() throws {
-        guard try control(["bootstrap", "system", PersonalPaths.system.daemonPlist.path]) == 0,
-              try loaded() else { throw SetupError.system }
+        guard try control(["bootstrap", "system", PersonalPaths.system.daemonPlist.path]) == 0 else {
+            throw SetupError.system
+        }
     }
 
     private func loginItem() throws -> [String: Any] {
@@ -60,13 +61,9 @@ struct SystemJobs: SetupSystem {
         }
     }
 
-    // The former service performs the deletion. Never ask for the record's data.
-    func verifyRetired() throws {
-        var query = try loginItem()
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        let status = SecItemCopyMatching(query as CFDictionary, nil)
-        guard status == errSecItemNotFound else {
-            throw UpgradeFailure(.verify, status: status == errSecSuccess ? nil : status)
-        }
+    // Upgrades retain the fixed keychain record after the old service has
+    // stopped. Uninstall and explicit revoke still use retire().
+    func verifyStopped() throws {
+        guard try !loaded() else { throw UpgradeFailure(.verify) }
     }
 }
