@@ -12,10 +12,19 @@ pin=${DESKBLEND_CERT_SHA256:?Missing certificate fingerprint}
 
 scratch=$(mktemp -d "${RUNNER_TEMP:-$TMPDIR}/deskblend.XXXXXXXX")
 keychain="$scratch/signing.keychain-db"
+keychain_list=()
+while IFS= read -r listed_keychain; do
+    [[ -n $listed_keychain ]] && keychain_list+=("$listed_keychain")
+done < <(security list-keychains -d user | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')
 mountpoint="$scratch/mount"
 mounted=no
 cleanup() {
-    if [[ -f "$keychain" ]]; then security delete-keychain "$keychain"; fi
+    if [[ -f "$keychain" ]]; then
+        if ((${#keychain_list[@]})); then
+            security list-keychains -d user -s "${keychain_list[@]}" >/dev/null || true
+        fi
+        security delete-keychain "$keychain"
+    fi
     if [[ $mounted == yes ]]; then hdiutil detach "$mountpoint" || return 1; fi
     rm -rf "$scratch"
 }
@@ -55,12 +64,14 @@ password=$(/usr/bin/openssl rand -hex 32)
 printf '%s' "$DESKBLEND_P12_BASE64" | /usr/bin/base64 -D > "$scratch/signer.p12"
 unset DESKBLEND_P12_BASE64
 security create-keychain -p "$password" "$keychain"
+security set-keychain-settings -lut 21600 "$keychain"
 security unlock-keychain -p "$password" "$keychain"
-security import "$scratch/signer.p12" -k "$keychain" -f pkcs12 -x -T /usr/bin/codesign \
+security import "$scratch/signer.p12" -k "$keychain" -f pkcs12 -T /usr/bin/codesign -T /usr/bin/security \
     -P "$DESKBLEND_P12_PASSWORD"
 unset DESKBLEND_P12_PASSWORD
 rm "$scratch/signer.p12"
 security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+security list-keychains -d user -s "$keychain" "${keychain_list[@]}"
 unset password
 security find-certificate -c 'DeskBlend Local Code Signing' -p "$keychain" > "$scratch/cert.pem"
 /usr/bin/openssl x509 -in "$scratch/cert.pem" -checkend 0 -noout
