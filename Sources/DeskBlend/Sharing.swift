@@ -10,6 +10,8 @@ final class Sharing {
     @ObservationIgnored var onReset: () -> Void = {}
     @ObservationIgnored var permitted: () -> Bool = { true }
     @ObservationIgnored private var active: ShareOptions = .off
+    @ObservationIgnored private var lastClipboardPoll: TimeInterval = 0
+    @ObservationIgnored private var lastFileMaintenance: TimeInterval = 0
 
     init(links: Connections, board: NSPasteboard? = nil) {
         link = ShareLink(links: links)
@@ -39,8 +41,21 @@ final class Sharing {
         }
     }
     func set(_ options: ShareOptions) { link.set(options) }
+    /// Explicit refreshes, including a user-triggered clipboard change, stay
+    /// immediate. The desktop loop uses the timed overload below.
     func tick() {
         files.tick()
         clipboard.poll()
+    }
+
+    func tick(now: TimeInterval) {
+        if now - lastFileMaintenance >= 1 {
+            lastFileMaintenance = now
+            files.tick(at: now)
+        }
+        if now - lastClipboardPoll >= 0.2 {
+            lastClipboardPoll = now
+            clipboard.poll()
+        }
     }
 }

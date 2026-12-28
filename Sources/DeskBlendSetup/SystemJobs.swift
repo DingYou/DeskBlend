@@ -54,15 +54,17 @@ struct SystemJobs: SetupSystem {
         ]
     }
 
-    func retire() throws {
-        let result = SecItemDelete(try loginItem() as CFDictionary)
-        guard result == errSecSuccess || result == errSecItemNotFound else {
-            throw UpgradeFailure(.delete, status: result)
+    // The running service owns this record and must revoke it. The installer
+    // only checks that the service-owned record is gone before removing files.
+    func verifyRetired() throws {
+        var query = try loginItem()
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        let status = SecItemCopyMatching(query as CFDictionary, nil)
+        guard status == errSecItemNotFound else {
+            throw UpgradeFailure(.verify, status: status == errSecSuccess ? nil : status)
         }
     }
 
-    // Upgrades retain the fixed keychain record after the old service has
-    // stopped. Uninstall and explicit revoke still use retire().
     func verifyStopped() throws {
         guard try !loaded() else { throw UpgradeFailure(.verify) }
     }

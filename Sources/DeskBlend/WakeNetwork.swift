@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import SystemConfiguration
 
 /// IPv4 values are in host byte order. A peer never chooses a destination or a port.
 struct WakeCard: Codable, Hashable, Sendable {
@@ -34,6 +35,15 @@ struct WakeRoute: Hashable, Sendable {
 }
 
 enum WakeNetwork {
+    static func directActive(_ route: Route) -> Bool {
+        // USB ports and Thunderbolt bridges can stay UP and RUNNING without a cable.
+        guard route.kind.isDirect, LinkProbe.snapshot().direct[route.name] == route.kind else { return false }
+        let key = SCDynamicStoreKeyCreateNetworkInterfaceEntity(nil, kSCDynamicStoreDomainState,
+                                                               route.name as CFString, kSCEntNetLink)
+        let link = SCDynamicStoreCopyValue(nil, key) as? [String: Any]
+        return link?[kSCPropNetLinkActive as String] as? Bool == true
+    }
+
     static func interfaces() -> [WakeInterface] {
         let direct = LinkProbe.snapshot().direct
         var list: UnsafeMutablePointer<ifaddrs>?

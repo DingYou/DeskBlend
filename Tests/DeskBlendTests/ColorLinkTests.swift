@@ -32,6 +32,7 @@ import Testing
         let data = try JSONSerialization.jsonObject(with: bytes) as? [String: [String: Any]]
         #expect(data?["hello"]?["colorSync"] as? Int == 1)
         #expect(data?["hello"]?["brightnessSync"] as? Int == 2)
+        #expect(data?["hello"]?["audio"] as? Int == 1)
         if case .hello(let version, let name, let kind, let known, let nonce, let share, let access) = old {
             #expect(version == 1 && name == "node" && kind == .loopback && !known && share == 1 && access == 1)
             let previous = try JSONDecoder().decode(Packet.self, from: JSONEncoder().encode(old))

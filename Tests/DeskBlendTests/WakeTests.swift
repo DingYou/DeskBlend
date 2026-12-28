@@ -1,6 +1,5 @@
 import AppKit
 import Foundation
-import LoginKit
 import Testing
 @testable import DeskBlend
 
@@ -169,6 +168,8 @@ private let nic = WakeInterface(name: "en8", card: localCard)
         #expect(b.wake.setSharing(true))
         try await eventually { a.wake.remote?.cards == [remoteCard] }
         #expect(!a.wake.canWake && a.wake.setAutomatic(true))
+        #expect(a.wake.resumeWake == .off)
+        #expect(a.wake.setResumeWake(.all) && a.wake.resumeWake == .all)
         f.a.disconnectCurrent()
         try await eventually { f.b.online == nil }
         #expect(a.wake.canWake)
@@ -182,9 +183,199 @@ private let nic = WakeInterface(name: "en8", card: localCard)
         try await f.connect()
         try await eventually { f.a.online != nil && a.wake.status == .connected }
         #expect(b.wake.setSharing(false))
-        try await eventually { a.wake.remote == nil && !a.wake.automatic }
+        try await eventually { a.wake.remote == nil && !a.wake.automatic && a.wake.resumeWake == .off }
         f.a.disconnectCurrent()
         a.wake.request(now: 205)
+        a.wake.request(now: 206, onResume: true)
+        #expect(sends == 2)
+    }
+
+    @Test func resumeWakePreservesExistingPairRecords() throws {
+        let record = Data(#"{"lock":true,"resumeWake":"direct"}"#.utf8)
+        let grant = try JSONDecoder().decode(AccessGrant.self, from: record)
+        #expect(grant.lock && grant.resumeWake == .direct)
+        #expect(try JSONDecoder().decode(AccessGrant.self, from: JSONEncoder().encode(grant)) == grant)
+        for (value, mode) in [("true", ResumeWakeMode.all), ("false", .off), (#""unknown""#, .off)] {
+            let legacy = Data("{\"lock\":true,\"resumeWake\":\(value)}".utf8)
+            let restored = try JSONDecoder().decode(AccessGrant.self, from: legacy)
+            #expect(restored.lock && restored.resumeWake == mode)
+        }
+    }
+
+    @Test @MainActor func directSessionCanShareLANWakeCardsWithoutEnablingManualBroadcast() async throws {
+        let pair = try PairFixture()
+        defer { pair.stop() }
+        let a = AccessCenter(links: pair.a), b = AccessCenter(links: pair.b)
+        a.console = { .desktop }
+        b.console = { .desktop }
+        pair.a.nextLoopbackLabel = Route(kind: .usb, name: "en5")
+        pair.b.nextLoopbackLabel = Route(kind: .usb, name: "en8")
+        b.wake.interfaces = { [WakeInterface(name: "en0", card: remoteCard)] }
+        a.wake.interfaces = { [nic] }
+        a.wake.send = { _ in Issue.record("仅直连时手动唤醒不能广播"); return false }
+        try await pair.connect()
+        try await pair.pair()
+        pair.a.changeMode(.direct)
+        pair.b.changeMode(.direct)
+        #expect(b.wake.setSharing(true))
+        try #require(b.wake.advertised == 1)
+        // Transport will retire the real loopback socket in direct mode.
+        a.wake.receive([remoteCard])
+        #expect(a.wake.remote?.cards == [remoteCard])
+        #expect(!a.wake.setAutomatic(true))
+        try #require(a.wake.setResumeWake(.direct))
+        pair.a.disconnectCurrent()
+        #expect(!a.wake.canWake)
+        a.wake.request(now: 100)
+        #expect(a.wake.status == .idle)
+        var routes = [WakeRoute]()
+        a.wake.send = { routes.append($0); return true }
+        a.wake.directActive = { $0 == Route(kind: .usb, name: "en5") }
+        a.wake.request(now: 101, onResume: true)
+        #expect(routes.map(\.name) == [nic.name])
+        #expect(routes.first?.broadcast == 0xc0a801ff && a.wake.status == .waiting)
+    }
+
+    @Test(arguments: [LinkKind.ethernet, .wifi])
+    @MainActor func directOnlyNeverWakesOverALANSessionAlone(_ kind: LinkKind) async throws {
+        let pair = try PairFixture(), desktop = Desktop()
+        defer { pair.stop(); desktop.cleanUp() }
+        let app = try desktop.app(pair.a)
+        defer { app.terminate() }
+        pair.a.nextLoopbackLabel = Route(kind: kind, name: "en7")
+        pair.b.nextLoopbackLabel = Route(kind: .wifi, name: "en0")
+        let wake = app.access.wake
+        wake.interfaces = { [nic] }
+        wake.directActive = { _ in true }
+        var sends = 0
+        wake.send = { _ in sends += 1; return true }
+        try await pair.connect()
+        try await pair.pair()
+        try #require(pair.a.updateAccess { $0.remoteWake = WakeLease(cards: [remoteCard], received: Date()) })
+        try #require(wake.setResumeWake(.direct))
+        wake.peerDisplay(true, now: 0)
+        wake.request(now: 1, onResume: true)
+        #expect(wake.status == .idle)
+        pair.a.disconnectCurrent()
+        try await eventually { wake.canWake }
+        wake.request(now: 20, onResume: true)
+        #expect(sends == 0 && wake.status == .idle)
+        try #require(wake.setResumeWake(.off))
+        wake.request(now: 21, onResume: true)
+        #expect(sends == 0 && wake.status == .idle)
+        try #require(wake.setResumeWake(.all))
+        wake.request(now: 22, onResume: true)
+        #expect(sends == 1 && wake.status == .waiting)
+    }
+
+    @Test @MainActor func resumeWaitsForTheSameDirectInterfaceBeforeSendingOverLAN() async throws {
+        let pair = try PairFixture(), desktop = Desktop()
+        defer { pair.stop(); desktop.cleanUp() }
+        let app = try desktop.app(pair.a)
+        defer { app.terminate() }
+        let wake = app.access.wake
+        let cable = Route(kind: .thunderbolt, name: "bridge0")
+        pair.a.nextLoopbackLabel = cable
+        pair.b.nextLoopbackLabel = Route(kind: .thunderbolt, name: "bridge1")
+        var active = Route(kind: .usb, name: "en5")
+        var checks: [Route] = []
+        var packets = [WakeRoute]()
+        wake.directActive = { checks.append($0); return $0 == active }
+        wake.interfaces = { [nic] }
+        wake.send = { packets.append($0); return true }
+        try await pair.connect()
+        try await pair.pair()
+        try #require(pair.a.updateAccess { $0.remoteWake = WakeLease(cards: [remoteCard], received: Date()) })
+        app.autoResumeWake(.direct)
+        #expect(pair.vaultA.record?.access?.resumeWake == .direct)
+        app.launch()
+        app.suspend(.sleep)
+        pair.a.disconnectCurrent()
+        try await eventually { wake.canWake && pair.b.online == nil }
+        app.resume(.sleep)
+        try await eventually { !checks.isEmpty }
+        #expect(checks == [cable] && packets.isEmpty)
+        active = cable
+        try await eventually { packets.count == 1 }
+        #expect(checks == [cable, cable])
+        #expect(packets.map(\.name) == [nic.name])
+
+        // A fallback over Wi-Fi must not receive the pending display request.
+        pair.a.nextLoopbackLabel = Route(kind: .wifi, name: "en0")
+        pair.b.nextLoopbackLabel = Route(kind: .ethernet, name: "en7")
+        try await pair.connect()
+        try await eventually { wake.status == .connected }
+        wake.peerDisplay(true, now: app.now)
+        #expect(wake.status == .connected)
+        pair.a.disconnectCurrent()
+        wake.request(now: app.now + 15, onResume: true)
+        #expect(packets.count == 1)
+    }
+
+    @Test @MainActor func directOnlyChecksTheCableAgainForAnOnlineDisplay() async throws {
+        let pair = try PairFixture()
+        defer { pair.stop() }
+        let a = AccessCenter(links: pair.a), b = AccessCenter(links: pair.b)
+        a.console = { .desktop }
+        b.console = { .desktop }
+        let cable = Route(kind: .usb, name: "en5")
+        pair.a.nextLoopbackLabel = cable
+        pair.b.nextLoopbackLabel = Route(kind: .usb, name: "en8")
+        b.wake.interfaces = { [WakeInterface(name: "en0", card: remoteCard)] }
+        var displays = 0
+        b.wake.wakeDisplay = { displays += 1; return true }
+        a.wake.send = { _ in Issue.record("在线时不应广播"); return false }
+        try await pair.connect()
+        try await pair.pair()
+        try #require(b.wake.setSharing(true))
+        try await eventually { a.wake.remote?.current == true }
+        try #require(a.wake.setResumeWake(.direct))
+        b.wake.displaySleep(true)
+        try await eventually { a.wake.canWake }
+        a.wake.directActive = { _ in false }
+        a.wake.request(now: 10, onResume: true)
+        #expect(a.wake.status == .idle)
+        a.wake.directActive = { $0 == cable }
+        a.wake.request(now: 11, onResume: true)
+        try await eventually { displays == 1 }
+        #expect(a.wake.status == .waiting)
+    }
+
+    @Test @MainActor func resumeWakeRequestsPeerOnceAfterCombinedWakeNotifications() async throws {
+        let pair = try PairFixture(), desktop = Desktop()
+        defer { pair.stop(); desktop.cleanUp() }
+        let app = try desktop.app(pair.a)
+        defer { app.terminate() }
+        let wake = app.access.wake
+        wake.interfaces = { [nic] }
+        var sends = 0
+        wake.send = { _ in sends += 1; return true }
+        try await pair.connect()
+        try await pair.pair()
+        try #require(pair.a.updateAccess {
+            $0.remoteWake = WakeLease(cards: [remoteCard], received: Date())
+            $0.resumeWake = .all
+        })
+        pair.a.disconnectCurrent()
+        try await eventually { wake.canWake }
+        app.launch()
+
+        app.suspend(.display)
+        app.suspend(.sleep)
+        app.resume(.display)
+        app.resume(.sleep)
+        try await eventually { sends == 1 }
+        #expect(sends == 1)
+        wake.forget()
+
+        desktop.console = .locked
+        app.suspend(.display)
+        app.resume(.display)
+        try await Task.sleep(for: .seconds(1))
+        #expect(sends == 1)
+
+        desktop.console = .desktop
+        try await eventually { sends == 2 }
         #expect(sends == 2)
     }
 

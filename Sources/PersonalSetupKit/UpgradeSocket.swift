@@ -110,6 +110,21 @@ final class UpgradeSocket: Sendable {
         guard Darwin.write(fd, &byte, 1) == 1 else { throw UpgradeFailure(.handoff) }
     }
 
+    func sendReply(_ reply: UpgradeResponse) throws {
+        try send(reply.rawValue)
+        guard reply != .ready else { return }
+        // The installer checks the socket peer again after each reply and
+        // after stopping the old service. Let it close first. SO_RCVTIMEO
+        // bounds this wait and no further commands are accepted.
+        var byte: UInt8 = 0
+        while true {
+            let count = Darwin.read(fd, &byte, 1)
+            if count == 0 { return }
+            if count < 0 && errno == EINTR { continue }
+            throw UpgradeFailure(.handoff)
+        }
+    }
+
     func readByte() throws -> UInt8 {
         var byte: UInt8 = 0
         guard Darwin.read(fd, &byte, 1) == 1 else { throw UpgradeFailure(.handoff) }
@@ -119,7 +134,7 @@ final class UpgradeSocket: Sendable {
 
 extension UpgradeTransaction {
     package static func authorized(_ request: PersonalRequest, verify: @escaping () throws -> Void) throws -> Self {
-        guard getuid() == 0, geteuid() == 0, let id = request.upgradeID else { throw SetupError.unauthorized }
+        guard getuid() == 0, geteuid() == 0, let id = request.handoffID else { throw SetupError.unauthorized }
         let client = try UpgradeSocket.connect(id: id)
         return Self(exchange: { step in
             try client.verifyController(request)
@@ -151,7 +166,7 @@ package struct UpgradeListener: Sendable {
                     throw UpgradeFailure(.handoff)
                 }
                 let reply = await respond(step)
-                try client.send(reply.rawValue)
+                try client.sendReply(reply)
                 if reply != .ready { return }
             }
             return

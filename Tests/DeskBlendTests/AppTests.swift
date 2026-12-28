@@ -233,19 +233,83 @@ import Testing
         #expect(!app.sharing)
     }
 
+    @Test func unchangedStatusSkipsAppKitReadsAndRefreshesAReplacementButton() throws {
+        final class Button: NSButton {
+            var reads = 0
+            override var image: NSImage? {
+                get { reads += 1; return super.image }
+                set { super.image = newValue }
+            }
+            override var title: String {
+                get { reads += 1; return super.title }
+                set { super.title = newValue }
+            }
+            override var toolTip: String? {
+                get { reads += 1; return super.toolTip }
+                set { super.toolTip = newValue }
+            }
+        }
+        let desktop = Desktop()
+        defer { desktop.cleanUp() }
+        let app = try desktop.app(Connections(name: "Local", localTest: true))
+        defer { app.terminate() }
+        app.showLatency = true
+        let delegate = AppDelegate(model: app)
+        let button = Button(frame: .zero)
+        delegate.configureStatusButton(button)
+        button.reads = 0
+        for _ in 0..<20 { delegate.configureStatusButton(button) }
+        #expect(button.reads == 0)
+        let replacement = NSButton(frame: .zero)
+        delegate.configureStatusButton(replacement)
+        #expect(replacement.image != nil && replacement.title == " —")
+        #expect(replacement.toolTip == app.serviceTitle)
+    }
+
+    @Test func statusButtonOnlyReplacesItsImageWhenTheSymbolChanges() throws {
+        final class Button: NSButton {
+            var changes = 0
+            override var image: NSImage? { didSet { changes += 1 } }
+        }
+        let desktop = Desktop()
+        defer { desktop.cleanUp() }
+        let app = try desktop.app(Connections(name: "Local", localTest: true))
+        defer { app.terminate() }
+        let delegate = AppDelegate(model: app)
+        let button = Button(frame: .zero)
+        delegate.configureStatusButton(button)
+        button.changes = 0
+        for _ in 0..<20 { delegate.configureStatusButton(button) }
+        #expect(button.changes == 0)
+        app.showLatency = true
+        delegate.configureStatusButton(button)
+        #expect(button.title == " —" && button.changes == 0)
+        button.changes = 0
+        app.cable = NearbyPeer(pin: "peer", name: "Mac", route: .init(kind: .usb, name: "test"))
+        delegate.configureStatusButton(button)
+        #expect(button.image != nil && button.changes == 1)
+        button.changes = 0
+        for _ in 0..<20 { delegate.configureStatusButton(button) }
+        #expect(button.changes == 0)
+        button.changes = 0
+        app.cable = nil
+        delegate.configureStatusButton(button)
+        #expect(button.image != nil && button.changes == 1)
+    }
+
     @Test func menuLatencyFollowsLiveSocketAndClearsOnDisconnect() async throws {
         let key = "local.deskblend.status.tests.\(UUID())"
         let settings = try #require(UserDefaults(suiteName: key))
         defer { settings.removePersistentDomain(forName: key) }
         let pair = try PairFixture()
         defer { pair.stop() }
-        let app = AppModel(defaults: settings, connections: pair.a)
+        let hardware = StubAudioHardware()
+        let app = AppModel(defaults: settings, connections: pair.a, audioHardware: hardware)
         defer { app.terminate() }
         let button = NSButton(frame: .zero)
-        app.onUpdate = { [weak app] in
-            guard let app else { return }
-            AppDelegate.configureStatusButton(button, model: app)
-        }
+        let delegate = AppDelegate(model: app)
+        app.onUpdate = { delegate.configureStatusButton(button) }
+        defer { app.onUpdate = nil }
         app.showLatency = true
         #expect(button.title == " —")
         try await pair.connect()
@@ -256,6 +320,13 @@ import Testing
         #expect(button.toolTip?.contains("Test-B · 本机回环") == true)
         app.showLatency = false
         #expect(button.title.isEmpty)
+        app.audio.setEnabled(.input, true)
+        hardware.report?(AudioReport(scanned: true, recording: true))
+        app.onUpdate?()
+        #expect(button.title == " ●" && button.toolTip?.contains("正在共享本机麦克风") == true)
+        hardware.report?(AudioReport(scanned: true, recording: false))
+        app.onUpdate?()
+        #expect(button.title.isEmpty && button.toolTip?.contains("正在共享本机麦克风") == false)
         app.showLatency = true
         pair.a.disconnectCurrent()
         #expect(button.title == " —")

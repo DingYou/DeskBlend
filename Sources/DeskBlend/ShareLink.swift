@@ -12,8 +12,8 @@ struct SharePath: Sendable {
     func accepts(_ path: NWPath) -> Bool {
         LinkProbe.snapshot().resolve(path, required: interface) == route
     }
-    func parameters(queue: DispatchQueue) throws -> NWParameters {
-        let p = try identity.parameters(queue: queue, pairedPin: pin)
+    func parameters(queue: DispatchQueue, audio: Bool = false) throws -> NWParameters {
+        let p = try identity.parameters(queue: queue, pairedPin: pin, audio: audio)
         if route.kind == .loopback { p.requiredInterfaceType = .loopback }
         else {
             guard let interface else { throw WireError.invalidPath }

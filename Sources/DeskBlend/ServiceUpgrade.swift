@@ -11,6 +11,7 @@ enum SetupControl: Equatable {
 @MainActor final class ServiceUpgrade {
     let id: UUID
     let origin: SetupControl
+    private let matchesGrant: (LoginProfile?) -> Bool
     private let sessionValid: () -> Bool
     private let now: () -> TimeInterval
     private var deadline: TimeInterval
@@ -19,9 +20,11 @@ enum SetupControl: Equatable {
     private(set) var previous: LoginProfile?
 
     init(id: UUID = UUID(), origin: SetupControl, now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         matchesGrant: @escaping (LoginProfile?) -> Bool,
          valid: @escaping () -> Bool) {
         self.id = id
         self.origin = origin
+        self.matchesGrant = matchesGrant
         self.now = now
         deadline = now() + 300
         sessionValid = valid
@@ -44,12 +47,14 @@ enum SetupControl: Equatable {
         if let grant {
             guard grant.owner == getuid() else { return .denied }
             if case .remote(_, let pin, let mode) = origin {
-                guard grant.peer == pin, grant.mode == mode else { return .denied }
+                guard grant.peer == pin, grant.mode == mode else { return .failed }
             }
-            let confirmed = await operation(.status)
-            guard case .status(let current) = confirmed, current == grant else { return .failed }
         }
+        guard matchesGrant(grant) else { return .failed }
+        let confirmed = await operation(.status)
         guard valid() else { return .cancelled }
+        guard case .status(let current) = confirmed else { return confirmed == .denied ? .denied : .unavailable }
+        guard current == grant, matchesGrant(current) else { return .failed }
         previous = grant
         return .cleared
     }

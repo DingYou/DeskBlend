@@ -89,6 +89,7 @@ final class CapsLockMonitor: KeyboardDevice {
     var perform: (CapsLockPress.Result) -> Void = { _ in }
     var warning: (String) -> Void = { _ in }
     private var manager: IOHIDManager?
+    private var keyboardConnection: io_connect_t = 0
     private var press = CapsLockPress()
     private var preferred: [Bool: KeyboardSource] = [:]
 
@@ -119,11 +120,13 @@ final class CapsLockMonitor: KeyboardDevice {
     }
 
     func stop() {
-        guard let hid = manager else { return }
-        manager = nil
         press = CapsLockPress()
-        IOHIDManagerUnscheduleFromRunLoop(hid, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
-        IOHIDManagerClose(hid, 0)
+        if let hid = manager {
+            manager = nil
+            IOHIDManagerUnscheduleFromRunLoop(hid, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+            IOHIDManagerClose(hid, 0)
+        }
+        closeKeyboardConnection()
     }
 
     private func evaluate(_ down: Bool, now: TimeInterval) {
@@ -133,17 +136,30 @@ final class CapsLockMonitor: KeyboardDevice {
 
     // Quartz can still report a previous event's AlphaShift after a change.
     // Read the actual latch through the same IOHID interface used to set it.
-    private func withKeyboardLock(_ body: (io_connect_t, Bool) -> Bool) -> Bool? {
+    private func closeKeyboardConnection() {
+        guard keyboardConnection != 0 else { return }
+        IOServiceClose(keyboardConnection)
+        keyboardConnection = 0
+    }
+
+    private func openKeyboardConnection() -> io_connect_t? {
+        if keyboardConnection != 0 { return keyboardConnection }
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
         guard service != IO_OBJECT_NULL else { return nil }
         defer { IOObjectRelease(service) }
-        var connection: io_connect_t = 0
-        guard IOServiceOpen(service, mach_task_self_, UInt32(kIOHIDParamConnectType), &connection) == KERN_SUCCESS
+        guard IOServiceOpen(service, mach_task_self_, UInt32(kIOHIDParamConnectType), &keyboardConnection) == KERN_SUCCESS
         else { return nil }
-        defer { IOServiceClose(connection) }
+        return keyboardConnection
+    }
+
+    private func withKeyboardLock(_ body: (io_connect_t, Bool) -> Bool) -> Bool? {
+        guard let connection = openKeyboardConnection() else { return nil }
         var locked = false
         guard IOHIDGetModifierLockState(connection, Int32(kIOHIDCapsLockState), &locked) == kIOReturnSuccess
-        else { return nil }
+        else {
+            closeKeyboardConnection()
+            return nil
+        }
         return body(connection, locked)
     }
 

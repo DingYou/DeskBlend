@@ -7,19 +7,27 @@ struct Crossing: Equatable {
 }
 
 struct EdgeRouter {
+    let layout: DisplayLayout?
+    private let paths: [Segment]
     private var last: SharedEdge?
     private var previous: TimeInterval = 0
     private var accumulated: CGFloat = 0
     private var suspendedUntil: TimeInterval = 0
+
+    // A session replaces the layout and its eligible seams together.
+    init(layout: DisplayLayout? = nil) {
+        self.layout = layout
+        paths = layout?.enabledSegments ?? []
+    }
+
     mutating func pause(now: TimeInterval) {
         last = nil
         accumulated = 0
         suspendedUntil = now + 0.32
     }
 
-    mutating func push(at point: CGPoint, by delta: CGPoint, layout: DisplayLayout,
-                       resistance: CGFloat, now: TimeInterval) -> Crossing? {
-        guard now >= suspendedUntil, let crossing = layout.crossing(point: point, movement: delta) else {
+    mutating func push(at point: CGPoint, by delta: CGPoint, resistance: CGFloat, now: TimeInterval) -> Crossing? {
+        guard now >= suspendedUntil, let crossing = layout?.crossing(point: point, movement: delta, through: paths) else {
             accumulated = 0
             last = nil
             return nil

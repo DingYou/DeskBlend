@@ -38,8 +38,8 @@ final class FakeJobs: SetupSystem {
         active = false
         pendingLoads = 0
     }
-    func retire() throws {
-        if failRetirement { throw SetupError.keychain }
+    func verifyRetired() throws {
+        if failRetirement { throw UpgradeFailure(.verify, status: -25244) }
         retired += 1
     }
 }
@@ -706,7 +706,7 @@ final class SetupFixture {
         #expect(f.jobs.active && f.paths.loadPins() == old.pins && f.jobs.retired == retired)
         f.jobs.failStop = false
         f.jobs.failRetirement = true
-        #expect(throws: SetupError.keychain) { try f.installer.apply(nil) }
+        #expect(throws: UpgradeFailure(.verify, status: -25244, restored: true)) { try f.installer.apply(nil) }
         #expect(f.jobs.active && f.paths.loadPins() == old.pins && f.jobs.retired == retired)
         f.jobs.failRetirement = false
         f.jobs.failedStarts = 1

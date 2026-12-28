@@ -16,9 +16,7 @@ struct BrightnessCurve: Codable, Equatable, Sendable {
     var calibrated: Bool { low != nil && middle != nil }
 
     static func estimate(for screen: ColorScreen) -> Self? {
-        let words = screen.name.uppercased().components(separatedBy: CharacterSet.alphanumerics.inverted)
-        guard screen.hardware.vendor == 0x10ac, words.contains("P2422HE") else { return nil }
-        return Self(high: 250)
+        screen.isDellP2422HE ? Self(high: 250) : nil
     }
 
     func units(forNits target: Int, maximum: Int) -> Int {

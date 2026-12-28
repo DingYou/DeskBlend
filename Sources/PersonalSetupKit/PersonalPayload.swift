@@ -30,6 +30,8 @@ package struct UpgradeFailure: Error, LocalizedError, Equatable, Codable, Sendab
         case delete = "清除登录授权"
         case verify = "复核授权是否已清除"
         case owner = "核对原授权管理员"
+        case grant = "核对原登录授权"
+        case session = "核对桌面控制会话"
         case oldService = "连接原登录服务"
         // Kept as the wire-compatible stage name for older failure replies.
         case revoke = "由原服务撤销授权"
@@ -50,7 +52,9 @@ package struct UpgradeFailure: Error, LocalizedError, Equatable, Codable, Sendab
         let rollback = restored ? "原组件已恢复，登录授权需重新核对。" : ""
         let hint = switch stage {
         case .owner: "请使用原授权管理员账户操作。"
-        case .handoff: "请确认桌面已解锁并重新发起升级。"
+        case .grant: "请核对原配对设备、连接模式和登录授权，刷新后重试。"
+        case .session: "请保持桌面解锁，使用同一控制会话重新确认。"
+        case .handoff: "未能与安装工具完成身份核验或通信。请重新打开「应用程序」中的 DeskBlend 后重试。"
         case .oldService, .startup: "请检查「登录项与扩展」后刷新。"
         default: "请在当前版本刷新并重试。"
         }

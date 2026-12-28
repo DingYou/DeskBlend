@@ -50,7 +50,7 @@ struct SharingPanel: View {
                        detail: "同步文字、富文本、链接和图片。截图时按住 Control 可直接复制。",
                        tint: Theme.blue)
                 option(\.files, icon: "folder", title: "文件传输",
-                       detail: "从访达拖到对端的文件夹或桌面。原件保留，重名时自动编号。",
+                       detail: "在访达按 ⌘C，等文件就绪后在对端按 ⌘V。原件保留，重名时自动编号。",
                        tint: Theme.teal)
             }
         }
@@ -85,7 +85,6 @@ struct SharingPanel: View {
         }
         VStack(alignment: .leading, spacing: 11) {
             hint("command", "两端同时开启上面两项后，在访达按 ⌘C 会传输所选文件。等文件就绪后，在另一台 Mac 按 ⌘V。")
-            hint("cursorarrow.motionlines", "跨屏拖动还需两端开启输入共享。把文件推过已连通的屏幕边缘，移到目标位置后松手。")
             hint("lock.shield", "本机记住这台 Mac 的两个开关。重启或解锁后仅恢复双方允许的项目，只同步新复制的内容。普通文字仍可能含密码。")
         }
         .padding(.horizontal, 6).padding(.top, 1)

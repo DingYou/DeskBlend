@@ -28,6 +28,26 @@ import Testing
         #expect(metrics.summary(now: 62.1).isEmpty)
     }
 
+    @Test func uncongestedMovesPreserveTheIntermediatePoint() async throws {
+        let pair = try PairFixture()
+        defer { pair.stop() }
+        try await pair.connect()
+        try await pair.pair()
+        var received: [InputCommand] = []
+        pair.b.onInput = { received.append($0) }
+        let id = UUID()
+        let right = InputCommand.event(id, 1, .init(.move(delta: .init(x: 5, y: 0), drag: nil, pressure: 0)))
+        let down = InputCommand.event(id, 2, .init(.move(delta: .init(x: 0, y: 4), drag: nil, pressure: 0)))
+        pair.a.publish(.input(right))
+        pair.a.publish(.input(down))
+        // A merged diagonal has the same endpoint and final sequence number.
+        try await eventually {
+            if case .event(_, 2, _) = received.last { return true }
+            return false
+        }
+        #expect(received == [right, down])
+    }
+
     @Test func queuedBatchesKeepReadingWhileMainIsBusy() async throws {
         let a = try DeviceIdentity(key: P256.Signing.PrivateKey())
         let b = try DeviceIdentity(key: P256.Signing.PrivateKey())

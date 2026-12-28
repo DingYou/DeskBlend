@@ -40,7 +40,7 @@ package enum LoginSigning {
               let flags = record[kSecCodeInfoFlags as String] as? NSNumber,
               flags.uint32Value & 0x10000 != 0, // hardened runtime
               let hash = record[kSecCodeInfoUnique as String] as? Data, hash.count == 20,
-              (record[kSecCodeInfoEntitlementsDict as String] as? [String: Any] ?? [:]).isEmpty else { return nil }
+              allowedEntitlements(record[kSecCodeInfoEntitlementsDict as String], identifier: identifier) else { return nil }
         let adHoc = flags.uint32Value & 2 != 0
         if let controllerSigner {
             guard identifier == LoginRole.controller.identifier, !adHoc,
@@ -51,6 +51,16 @@ package enum LoginSigning {
             guard digest.map({ String(format: "%02x", $0) }).joined() == controllerSigner else { return nil }
         } else if !adHoc { return nil }
         return hash.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func allowedEntitlements(_ value: Any?, identifier: String) -> Bool {
+        guard let value else { return true }
+        guard let keys = value as? [String: Any] else { return false }
+        if keys.isEmpty { return true } // Older personal builds and all non-desktop components.
+        guard identifier == LoginRole.controller.identifier, keys.count == 1,
+              let audio = keys["com.apple.security.device.audio-input"] as? NSNumber,
+              CFGetTypeID(audio) == CFBooleanGetTypeID() else { return false }
+        return audio.boolValue
     }
 
     package static func policy(for role: LoginRole) -> LoginPolicy? {

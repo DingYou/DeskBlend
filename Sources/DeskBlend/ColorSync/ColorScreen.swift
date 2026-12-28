@@ -24,6 +24,10 @@ struct ColorScreen: Equatable, Identifiable, Sendable {
     let extendedRange: Bool
     var vertical: Bool { rotation % 180 != 0 }
     var label: String { name + (vertical ? " · 竖屏" : " · 横屏") }
+    var isDellP2422HE: Bool {
+        guard hardware.vendor == 0x10ac else { return false }
+        return name.uppercased().components(separatedBy: CharacterSet.alphanumerics.inverted).contains("P2422HE")
+    }
 
     private static func uuid(_ display: CGDirectDisplayID) -> String? {
         guard let uuid = CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue() else { return nil }

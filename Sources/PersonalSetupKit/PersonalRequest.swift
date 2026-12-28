@@ -10,28 +10,35 @@ package struct PersonalRequest: Sendable, Equatable {
     package let uid: uid_t
     private let controller: String
     private let prior: String
-    package let upgradeID: UUID?
+    package let handoffID: UUID?
+    package var upgradeID: UUID? { action == .upgrade ? handoffID : nil }
 
     package init(_ action: PersonalAction, plan: PersonalPlan, pid: pid_t, uid: uid_t) throws {
         guard plan.permits(action) else { throw SetupError.changed }
         var values = [action.rawValue, String(pid), String(uid), plan.identity.pins.controller, plan.stamp]
-        if action == .upgrade { values.append(UUID().uuidString) }
+        if action == .upgrade || action == .uninstall {
+            values.append(UUID().uuidString)
+        }
         try self.init(arguments: values)
     }
 
     package init(arguments: [String]) throws {
         guard let first = arguments.first, let action = PersonalAction(rawValue: first),
-              arguments.count == (action == .upgrade ? 6 : 5),
+              arguments.count == 5 || ((action == .upgrade || action == .uninstall) && arguments.count == 6),
               let pid = pid_t(arguments[1]), pid > 1, String(pid) == arguments[1],
               let uid = uid_t(arguments[2]), uid != 0, String(uid) == arguments[2],
               Self.hex(arguments[3], count: 40), Self.hex(arguments[4], count: 64)
         else { throw SetupError.unauthorized }
-        if action == .upgrade {
-            guard let id = UUID(uuidString: arguments[5]), id.uuidString == arguments[5] else {
+        if arguments.count == 6 {
+            guard action == .upgrade || action == .uninstall,
+                  let id = UUID(uuidString: arguments[5]), id.uuidString == arguments[5] else {
                 throw SetupError.unauthorized
             }
-            upgradeID = id
-        } else { upgradeID = nil }
+            handoffID = id
+        } else {
+            guard action != .upgrade else { throw SetupError.unauthorized }
+            handoffID = nil
+        }
         self.action = action
         self.pid = pid
         self.uid = uid
@@ -40,7 +47,8 @@ package struct PersonalRequest: Sendable, Equatable {
     }
 
     package var arguments: [String] {
-        [action.rawValue, String(pid), String(uid), controller, prior] + (upgradeID.map { [$0.uuidString] } ?? [])
+        [action.rawValue, String(pid), String(uid), controller, prior] +
+            (handoffID.map { [$0.uuidString] } ?? [])
     }
 
     package func matches(_ plan: PersonalPlan) -> Bool {

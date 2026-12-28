@@ -5,9 +5,13 @@ import Observation
 
 @MainActor @Observable
 final class BootSupport {
+    private enum Activity { case idle, refreshing, terminal }
+
     private let links: Connections
     private(set) var status: BootStatus?
-    private(set) var busy = false
+    private var activity = Activity.idle
+    var busy: Bool { activity != .idle }
+    var preparingTerminal: Bool { activity == .terminal }
     private(set) var feedback: String?
     @ObservationIgnored var allowed: () -> Bool = { false }
     @ObservationIgnored var control: () -> SetupControl? = { .local }
@@ -44,14 +48,14 @@ final class BootSupport {
     }
     func refresh() async {
         guard !busy else { return }
-        busy = true
+        activity = .refreshing
+        defer { activity = .idle }
         status = await inspect()
-        busy = false
     }
     func restart(confirmed: Bool, source: SetupControl = .local) async {
         guard confirmed, !busy, allowed(), control() == source else { return }
-        busy = true
-        defer { busy = false }
+        activity = .terminal
+        defer { activity = .idle }
         status = await inspect()
         guard status?.canRestart == true, allowed(), control() == source else {
             feedback = "设备状态或权限已变化，未发起授权重启。"
@@ -68,8 +72,8 @@ final class BootSupport {
     func connect(to address: BootContact, account: String, confirmed: Bool, source: SetupControl = .local) async {
         guard confirmed, !busy, allowed(), control() == source, address == saved, let peer = links.trusted,
               address.current(peer: peer.pin, mode: links.mode), let url = address.url(account: account) else { return }
-        busy = true
-        defer { busy = false }
+        activity = .terminal
+        defer { activity = .idle }
         await handoff(url)
     }
     private func handoff(_ url: URL) async {

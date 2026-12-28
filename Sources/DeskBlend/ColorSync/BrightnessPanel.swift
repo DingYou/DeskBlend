@@ -16,7 +16,7 @@ struct BrightnessPanel: View {
     private var detail: String {
         if model.links.online == nil { return "连接已配对的 Mac 后，在两端分别开启。" }
         if !model.links.supportsBrightnessSync { return "请将两台 Mac 都更新到支持 nits 同步的版本。" }
-        if !sync.options.enabled { return "按 MacBook 内屏的 nits 调节外屏背光，支持亮度键和自动亮度。" }
+        if !sync.options.enabled { return "两台 Mac 的外接屏都跟随 MacBook 内屏，支持亮度键和自动亮度。" }
         if !sync.running { return "同步已暂停，返回已解锁的桌面后继续。" }
         if sync.local == nil { return "正在检测内屏…" }
         if sync.peer == nil { return "等待对端开启亮度同步并解锁桌面。" }
@@ -45,10 +45,7 @@ struct BrightnessPanel: View {
                             Text("跟随对端").tag(ColorRole.receiver)
                         }.labelsHidden().pickerStyle(.segmented).frame(width: 300)
                     }
-                    if sync.direction == .receiver && sync.nits != nil {
-                        if sync.panels.isEmpty {
-                            Text("未找到可识别的独立外接屏，请检查连接和镜像设置。").foregroundStyle(.secondary)
-                        }
+                    if !sync.panels.isEmpty {
                         ForEach(sync.panels) { panel in
                             Divider()
                             row(panel)
@@ -56,8 +53,10 @@ struct BrightnessPanel: View {
                         if sync.panels.contains(where: { $0.issue != nil && $0.issue != .extended && $0.issue != .calibration }) {
                             Button("重新检测并继续跟随") { sync.displaysChanged(retry: true) }
                         }
-                        Text("滑块可偏移 ±30 nits。超过上限时使用最高背光。请避免其他软件同时调光。")
+                        Text("本机每块外接屏可单独偏移 ±30 nits。超过上限时使用最高背光。请避免其他软件同时调光。")
                             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    } else if sync.direction == .receiver && sync.nits != nil {
+                        Text("本机未找到可识别的独立外接屏，请检查连接和镜像设置。").foregroundStyle(.secondary)
                     }
                 }
                 ForEach(sync.warnings.keys.sorted(), id: \.self) { id in

@@ -19,6 +19,54 @@ import Testing
         print("Read-only FileVault check · \(local.volume.rawValue) · restart eligible \(local.canRestart) · SSH loaded \(local.sshLoaded)")
     }
 
+    @Test func refreshingFileVaultKeepsDesktopSessionsRunning() async throws {
+        let pair = try PairFixture(), left = Desktop(), right = Desktop()
+        defer { pair.stop(); left.cleanUp(); right.cleanUp() }
+        let a = try left.app(pair.a), b = try right.app(pair.b)
+        defer { a.terminate(); b.terminate() }
+        a.launch()
+        b.launch()
+        try await pair.connect()
+        try await pair.pair()
+        a.colorSync.set(.init(enabled: true, role: .source))
+        b.colorSync.set(.init(enabled: true, role: .receiver))
+        a.brightnessSync.set(.init(enabled: true, role: .source))
+        b.brightnessSync.set(.init(enabled: true, role: .receiver))
+        try await eventually { b.colorSync.sample?.light != nil && b.brightnessSync.nits == 222 }
+        let color = try #require(b.colorSync.local?.id)
+        let brightness = try #require(b.brightnessSync.local?.id)
+
+        // Hold the page's initial query across two desktop updates and a second refresh.
+        let status = BootStatus(volume: .unknown, supported: false, sshLoaded: false)
+        var reply: CheckedContinuation<BootStatus, Never>?
+        var checks = 0
+        b.boot.inspect = {
+            checks += 1
+            guard checks == 1 else { return status }
+            return await withCheckedContinuation { reply = $0 }
+        }
+        let refresh = Task { await b.boot.refresh() }
+        defer { reply?.resume(returning: status) }
+        try await eventually { reply != nil }
+        await b.boot.refresh()
+        #expect(checks == 1 && b.boot.busy)
+        for _ in 0..<2 {
+            let previous = b.timestamp
+            try await eventually { b.timestamp > previous }
+            #expect(b.colorSync.local?.id == color && b.colorSync.sample?.light != nil)
+            #expect(b.brightnessSync.local?.id == brightness && b.brightnessSync.nits == 222)
+            #expect(!b.audio.suspended)
+        }
+        b.reportedLock(true)
+        #expect(!b.colorSync.running && !b.brightnessSync.running && b.audio.suspended)
+        b.reportedLock(false)
+        #expect(b.colorSync.running && b.brightnessSync.running && !b.audio.suspended)
+        reply?.resume(returning: status)
+        reply = nil
+        await refresh.value
+        #expect(!b.boot.busy && b.boot.status == status)
+    }
+
     @Test func commandResourceIsFixedLocalAndUnmodified() throws {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Resources/AuthorizedRestart.command")
@@ -61,7 +109,8 @@ import Testing
         var launches = 0
         boot.allowed = { allowed }
         boot.inspect = { BootStatus(volume: .on, supported: true, sshLoaded: false) }
-        boot.openTerminal = { target in
+        boot.openTerminal = { [unowned boot] target in
+            #expect(boot.preparingTerminal && boot.busy)
             #expect(target == original)
             launches += 1
         }
@@ -72,9 +121,12 @@ import Testing
         await boot.restart(confirmed: true)
         #expect(launches == 0)
         allowed = true
-        boot.inspect = { BootStatus(volume: .off, supported: true, sshLoaded: true) }
+        boot.inspect = { [unowned boot] in
+            #expect(boot.preparingTerminal && boot.busy)
+            return BootStatus(volume: .off, supported: true, sshLoaded: true)
+        }
         await boot.restart(confirmed: true)
-        #expect(launches == 0)
+        #expect(launches == 0 && !boot.busy && !boot.preparingTerminal)
         boot.inspect = { BootStatus(volume: .on, supported: true, sshLoaded: true) }
         boot.script = { nil }
         await boot.restart(confirmed: true)
@@ -96,7 +148,10 @@ import Testing
         var stopped = 0
         boot.allowed = { permitted }
         boot.prepare = { stopped += 1 }
-        boot.openTerminal = { _ in requests += 1 }
+        boot.openTerminal = { [unowned boot] _ in
+            #expect(boot.preparingTerminal && boot.busy)
+            requests += 1
+        }
         try await f.connect()
         try await f.pair()
         let id = try #require(f.a.trusted?.pin)

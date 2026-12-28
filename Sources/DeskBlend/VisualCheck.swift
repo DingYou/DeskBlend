@@ -15,6 +15,24 @@ import Synchronization
     override func stop() { current = nil }
 }
 
+@MainActor private final class PreviewAudio: AudioHardware {
+    var report: (@MainActor @Sendable (AudioReport) -> Void)?
+    let laptop: Bool
+    init(laptop: Bool) { self.laptop = laptop }
+    func configure(_ work: AudioWork) {
+        let devices = AudioSide.allCases.map { side in
+            LocalAudioDevice(uid: laptop ? "laptop" : "headset", name: laptop ? "MacBook Pro" : "AirPods Pro",
+                             kind: laptop ? .builtIn : .bluetooth, side: side)
+        }
+        let value = AudioReport(scanned: work.scan, devices: devices, playing: work.playback?.stream.id,
+                                capturing: work.system?.id, recording: work.microphone != nil,
+                                published: work.publishMicrophone, reading: laptop && work.publishMicrophone)
+        Task { [weak self] in self?.report?(value) }
+    }
+    func retry() {}
+    func terminate() {}
+}
+
 private final class PreviewSensor: AmbientDevice {
     func read() -> AmbientLight? { .init(lux: 320, cct: 3840) }
 }
@@ -91,7 +109,9 @@ enum VisualCheck {
             let tap = PreviewTap(marker: 0)
             let model = AppModel(defaults: isolated, connections: local, board: board, eventTap: tap,
                                  readPermissions: { grants }, secureInput: { grants.secure }, colorSync: colors(local),
-                                 brightnessSync: brightness)
+                                 brightnessSync: brightness, audioHardware: PreviewAudio(laptop: true))
+            let peerAudio = AudioSharing(links: other, defaults: isolated, hardware: PreviewAudio(laptop: false))
+            defer { peerAudio.terminate() }
             model.checkFreshPermissions = { nil }
             let peerSharing = Sharing(links: other, board: peerBoard)
             let peerAccess = AccessCenter(links: other)
@@ -214,13 +234,14 @@ enum VisualCheck {
             model.setSharing(false)
             model.page = .colorSync
             model.colorSync.set(.init(enabled: true, role: .source))
-            brightness.set(.init(enabled: true, role: .source))
+            brightness.set(.init(enabled: true, role: .source, offsets: ["demo-90": 20]))
             try await waitFor { model.colorSync.hasSensor }
             try await capture("color-waiting")
             peerColors.set(.init(enabled: true, role: .receiver))
             peerBrightness.set(.init(enabled: true, role: .receiver))
             try await waitFor {
-                model.colorSync.direction == .source && peerColors.sample?.light != nil && peerBrightness.nits == 222
+                model.colorSync.direction == .source && peerColors.sample?.light != nil &&
+                    brightness.panels.compactMap(\.current) == [89, 97] && peerBrightness.nits == 222
             }
             try await capture("color-source")
             model.colorSync.set(.init(enabled: true, role: .receiver, strength: 80, offset: -100,
@@ -354,6 +375,29 @@ enum VisualCheck {
             win.setContentSize(.init(width: 838, height: 622))
             win.appearance = NSAppearance(named: .darkAqua)
             try await capture("connected-small")
+            model.page = .audio
+            for audio in [model.audio, peerAudio] {
+                audio.setEnabled(.output, true)
+                audio.setEnabled(.input, true)
+                audio.allowLocalMicrophone(true)
+            }
+            try await waitFor { model.audio.output.connected && model.audio.input.connected }
+            try await capture("audio-small-dark")
+            win.appearance = NSAppearance(named: .aqua)
+            win.setContentSize(.init(width: 910, height: 705))
+            for side in AudioSide.allCases {
+                let choices = model.audio.devices(side)
+                model.audio.select(side, primary: choices.first { $0.kind == .bluetooth },
+                                   backup: choices.first { $0.kind == .builtIn })
+            }
+            try await capture("audio-active")
+            model.audio.select(.output, primary: model.audio.devices(.output).first { $0.kind == .builtIn },
+                               backup: nil)
+            model.audio.setMuted(true)
+            win.setContentSize(.init(width: 838, height: 622))
+            try await capture("audio-receiving")
+            model.audio.disable()
+            peerAudio.disable()
             win.appearance = NSAppearance(named: .aqua)
             win.appearance = NSAppearance(named: .darkAqua)
             model.page = .exchange

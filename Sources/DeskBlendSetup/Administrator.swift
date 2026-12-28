@@ -64,8 +64,17 @@ enum Administrator {
         try payload.verifyController(PersonalPaths.system.controller)
         _ = umask(0o022)
         let jobs = SystemJobs()
-        let migration = request.action == .upgrade
-            ? try UpgradeTransaction.authorized(request, verify: jobs.verifyStopped) : nil
+        let migration: UpgradeTransaction?
+        if request.action == .upgrade {
+            migration = try UpgradeTransaction.authorized(request, verify: jobs.verifyStopped)
+        } else if request.action == .uninstall, request.handoffID != nil {
+            migration = try UpgradeTransaction.authorized(request) {
+                try jobs.verifyStopped()
+                try jobs.verifyRetired()
+            }
+        } else {
+            migration = nil
+        }
         let installer = PersonalInstaller(paths: .system, system: jobs, upgrade: migration)
         return try .success(installer.apply(request.action, payload: payload, confirmed: plan))
     }

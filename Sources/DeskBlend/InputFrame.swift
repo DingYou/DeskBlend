@@ -96,15 +96,15 @@ struct InputFrame: Codable, Equatable, Sendable {
 
     /// Ignore the macOS power key, unrelated system events and unrecognized
     /// types. No text extraction, character mapping or keyboard layout logging.
-    static func capture(_ event: CGEvent) -> Self? {
-        let kind = UInt32(truncatingIfNeeded: event.integer(55))
+    static func capture(_ event: CGEvent, type: CGEventType? = nil) -> Self? {
+        let kind = type?.rawValue ?? UInt32(truncatingIfNeeded: event.integer(55))
         let action: Action
         let flags = event.flags.rawValue & 0xffff_ffff
         switch kind {
         case 1...7, 25...27:
             let index: UInt8
             switch kind {
-            case 1, 2, 6: index = 0
+            case 1, 2, 5, 6: index = 0
             case 3, 4, 7: index = 1
             default: index = UInt8(clamping: event.integer(3))
             }

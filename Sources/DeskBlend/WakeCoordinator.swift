@@ -3,6 +3,19 @@ import Foundation
 import Observation
 import IOKit.pwr_mgt
 
+enum ResumeWakeMode: String, Codable, Sendable {
+    case off, direct, all
+
+    init(from decoder: any Decoder) throws {
+        let value = try decoder.singleValueContainer()
+        if let enabled = try? value.decode(Bool.self) {
+            self = enabled ? .all : .off
+        } else {
+            self = Self(rawValue: try value.decode(String.self)) ?? .off
+        }
+    }
+}
+
 struct WakeLease: Codable, Equatable, Sendable {
     let cards: [WakeCard]
     let received: Date
@@ -60,6 +73,8 @@ final class WakeCoordinator {
     private(set) var advertised = 0
     private(set) var deadline: TimeInterval?
     @ObservationIgnored var interfaces: () -> [WakeInterface] = { WakeNetwork.interfaces() }
+    @ObservationIgnored var directActive: (Route) -> Bool = { WakeNetwork.directActive($0) }
+    @ObservationIgnored private var lastDirectPeer: NearbyPeer?
     @ObservationIgnored var send: (WakeRoute) -> Bool = { WakeNetwork.send($0) }
     @ObservationIgnored var permitted: () -> Bool = { false }
     @ObservationIgnored var wakeDisplay: (() -> Bool)?
@@ -67,6 +82,7 @@ final class WakeCoordinator {
     @ObservationIgnored private var lastDisplayWake: TimeInterval = -.infinity
     @ObservationIgnored private var localDisplaySleeping = false
     @ObservationIgnored private var followUpUntil: TimeInterval?
+    @ObservationIgnored private var resumeRequest = false
     private(set) var peerDisplaySleeping = false
     @ObservationIgnored private var nextRequest: TimeInterval = 0
     @ObservationIgnored var settingsAllowed: () -> Bool = { true }
@@ -86,10 +102,26 @@ final class WakeCoordinator {
     var sharing: Bool { links.trusted?.access?.shareWake == true && !suspended }
     var remote: WakeLease? { rejected ? nil : links.trusted?.access?.remoteWake }
     var automatic: Bool { links.trusted?.access?.edgeWake == true && !rejected }
-    var canWake: Bool {
+    var resumeWake: ResumeWakeMode { rejected ? .off : links.trusted?.access?.resumeWake ?? .off }
+    var canEnableResumeWake: Bool { settingsAllowed() && remote?.current == true }
+    var canWake: Bool { canRequest(allowBroadcast: links.mode != .direct) }
+    private func canRequest(allowBroadcast: Bool) -> Bool {
         guard status != .waiting, !loginConnected else { return false }
         if links.supportsAccess { return peerDisplaySleeping }
-        return links.mode != .direct && links.state == .browsing && links.online == nil && remote?.current == true
+        return allowBroadcast && links.state == .browsing && links.online == nil && remote?.current == true
+    }
+    private var allowsResumeWake: Bool {
+        switch resumeWake {
+        case .off: return false
+        case .all: return true
+        case .direct:
+            // A sleeping Mac may have dropped TLS. Recheck that exact interface,
+            // never an arbitrary connected adapter or the previous route alone.
+            guard links.mode != .lan, links.needsPairing == nil,
+                  let peer = links.online ?? lastDirectPeer, peer.pin == links.trusted?.pin,
+                  peer.route.kind.isDirect else { return false }
+            return directActive(peer.route)
+        }
     }
     var watching: Bool { automatic && canWake && savedLayout != nil }
     var savedLayout: DisplayLayout? { links.trusted?.access?.wakeLayout }
@@ -122,6 +154,11 @@ final class WakeCoordinator {
             if !value { $0.wakeLayout = nil }
         }
     }
+    @discardableResult
+    func setResumeWake(_ value: ResumeWakeMode) -> Bool {
+        guard permitted(), value == .off || canEnableResumeWake else { return false }
+        return links.updateAccess { $0.resumeWake = value }
+    }
     func displaySleep(_ sleeping: Bool) {
         localDisplaySleeping = sleeping
         if links.supportsAccess { links.publish(.access(.displaySleeping(sharing && sleeping))) }
@@ -142,6 +179,7 @@ final class WakeCoordinator {
         peerDisplaySleeping = sleeping
         if sleeping, let until = followUpUntil, until > now {
             followUpUntil = nil
+            guard !resumeRequest || allowsResumeWake else { return }
             links.publish(.access(.requestDisplay))
             status = .waiting
             deadline = until
@@ -157,16 +195,17 @@ final class WakeCoordinator {
         guard links.supportsAccess else { return }
         displaySleep(localDisplaySleeping)
         guard permitted() else { return }
-        let cards = sharing && links.mode != .direct ? Array(interfaces().prefix(4).map(\.card)) : []
+        // An authorized direct session can exchange LAN cards for linked wake.
+        let cards = sharing ? Array(interfaces().prefix(4).map(\.card)) : []
         advertised = cards.count
         links.publish(.access(.wake(cards)))
     }
     func receive(_ cards: [WakeCard]) {
         guard permitted(), links.supportsAccess else { return }
-        guard !cards.isEmpty, cards.count <= 4, cards.allSatisfy(\.valid), links.mode != .direct else {
-            if links.trusted?.access?.remoteWake != nil || automatic {
+        guard !cards.isEmpty, cards.count <= 4, cards.allSatisfy(\.valid) else {
+            if links.trusted?.access?.remoteWake != nil || automatic || resumeWake != .off {
                 rejected = true
-                links.updateAccess { $0.remoteWake = nil; $0.edgeWake = false; $0.wakeLayout = nil }
+                links.updateAccess { $0.remoteWake = nil; $0.edgeWake = false; $0.resumeWake = .off; $0.wakeLayout = nil }
             }
             return
         }
@@ -174,17 +213,20 @@ final class WakeCoordinator {
         rejected = !links.updateAccess { $0.remoteWake = WakeLease(cards: cards, received: Date()) }
     }
     func connected() {
+        lastDirectPeer = links.online?.route.kind.isDirect == true ? links.online : nil
         peerDisplaySleeping = false
         if status == .waiting { status = .connected; followUpUntil = deadline }
         else { status = .idle }
         deadline = nil
     }
-    func reset() {
+    func reset(keepRoute: Bool = false) {
+        if !keepRoute { lastDirectPeer = nil }
         status = .idle
         deadline = nil
         advertised = 0
         peerDisplaySleeping = false
         followUpUntil = nil
+        resumeRequest = false
     }
     func forget() {
         reset()
@@ -194,8 +236,11 @@ final class WakeCoordinator {
         suspended = false
         defaults?.removeObject(forKey: blockedKey)
     }
-    func request(now: TimeInterval) {
-        guard permitted(), canWake, now >= nextRequest else { return }
+    func request(now: TimeInterval, onResume: Bool = false) {
+        guard permitted(), now >= nextRequest, canRequest(allowBroadcast: onResume || links.mode != .direct),
+              !onResume || allowsResumeWake else { return }
+        resumeRequest = onResume
+        followUpUntil = nil
         if links.supportsAccess && peerDisplaySleeping {
             nextRequest = now + 10
             status = .waiting
@@ -204,7 +249,8 @@ final class WakeCoordinator {
             return
         }
         guard let remote else { return }
-        let routes = WakeNetwork.routes(cards: remote.cards, interfaces: interfaces(), mode: links.mode)
+        // A linked wake explicitly allows a LAN packet even for a direct-only session.
+        let routes = WakeNetwork.routes(cards: remote.cards, interfaces: interfaces(), mode: onResume ? .lan : links.mode)
         nextRequest = now + 10
         guard !routes.isEmpty else { status = .noRoute; return }
         let sent = routes.map(send)

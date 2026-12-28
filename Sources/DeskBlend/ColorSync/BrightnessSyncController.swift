@@ -144,7 +144,7 @@ import Observation
                     self?.warnings[id] = issue.map { name + " · " + $0.rawValue }
                 }
             }
-        } else if suspended || direction == .receiver {
+        } else if suspended || direction != nil {
             // A restore can still be reading the panel after direction cleared.
             for output in outputs.values { output.pause() }
         }
@@ -206,8 +206,8 @@ import Observation
     }
 
     private func updateScreens(retry: Bool = false) {
-        guard running, direction == .receiver else { return }
-        guard let nits, inbox?.current(now: clock()) == nits else {
+        guard running, let direction else { return }
+        guard let nits, direction == .source || inbox?.current(now: clock()) == nits else {
             for output in outputs.values { output.pause() }
             panels = []
             return
@@ -261,5 +261,6 @@ import Observation
         let message = BrightnessMessage(source: local.id, recipient: peer.id, pin: pin,
                                         sequence: sequence, nits: value)
         links.publish(.brightnessSync(.sample(message)))
+        updateScreens()
     }
 }

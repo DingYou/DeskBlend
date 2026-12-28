@@ -136,8 +136,8 @@ final class InputSession {
     @ObservationIgnored private var outgoing: FileOffer?
     @ObservationIgnored private var incoming: FileOffer?
     @ObservationIgnored private var primaryHeld = false
-    @ObservationIgnored private var layout: DisplayLayout?
     @ObservationIgnored private var router = EdgeRouter()
+    private var layout: DisplayLayout? { router.layout }
     @ObservationIgnored private var localKeys = InputLedger()
     @ObservationIgnored var keepsBrightnessKeys: () -> Bool = { false }
     @ObservationIgnored private var localBrightnessKeys = Set<UInt16>()
@@ -168,7 +168,7 @@ final class InputSession {
         let ready = enabled && layout?.valid == true
         guard ready != self.enabled || layout != self.layout else { return }
         stop(now: now)
-        self.layout = layout
+        router = EdgeRouter(layout: layout)
         let changed = self.enabled != ready
         self.enabled = ready
         if changed { keyboard.configure(enabled: ready, readyDuration: readyDuration) }
@@ -281,7 +281,7 @@ final class InputSession {
         }
         if case .move(let delta, nil, _) = frame.action, localKeys.neutral,
            frame.flags & 0x9e0000 == 0,
-           let crossing = router.push(at: point, by: delta, layout: layout, resistance: resistance, now: now) {
+           let crossing = router.push(at: point, by: delta, resistance: resistance, now: now) {
             request(crossing.target, now: now)
         }
         return false
@@ -417,7 +417,7 @@ final class InputSession {
                 dragging?.discard(offer.id)
             }
             if incoming == nil, drag == nil, injected.neutral,
-               let edge = router.push(at: next, by: diff, layout: layout, resistance: resistance, now: now) {
+               let edge = router.push(at: next, by: diff, resistance: resistance, now: now) {
                 stop(now: now, destination: edge.target)
                 return
             }
@@ -447,7 +447,7 @@ final class InputSession {
                               _ now: TimeInterval) -> (FileOffer, Crossing)? {
         guard let dragging, dragging.enabled else { return nil }
         dragging.approach(point, layout: layout)
-        guard let edge = router.push(at: point, by: delta, layout: layout, resistance: resistance, now: now),
+        guard let edge = router.push(at: point, by: delta, resistance: resistance, now: now),
               let offer = dragging.prepare(), offer.valid else { return nil }
         return (offer, edge)
     }

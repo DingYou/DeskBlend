@@ -285,6 +285,35 @@ final class SessionFixture {
         #expect(f.da.point == CGPoint(x: 1196, y: 422))
     }
 
+    @Test func reconfiguringTheDeskImmediatelyReplacesActiveSeams() throws {
+        let f = SessionFixture()
+        let point = CGPoint(x: 1199, y: 422)
+        var layout = SessionFixture.desk
+        layout.settings.disabled = Set(layout.segments.map(\.edge))
+        f.a.configure(layout: layout, enabled: true, now: f.t)
+        f.t += 0.5
+        _ = f.a.local(right, at: point, now: f.t)
+        #expect(f.a.role == .local && f.fromA.isEmpty)
+
+        layout.settings.disabled.removeAll()
+        layout.settings.offset.y = 120
+        f.a.configure(layout: layout, enabled: true, now: f.t)
+        f.t += 0.5
+        _ = f.a.local(right, at: .init(x: 1199, y: 119), now: f.t)
+        #expect(f.a.role == .local && f.fromA.isEmpty)
+        _ = f.a.local(right, at: point, now: f.t)
+        guard case .request(_, let entry, _) = try #require(f.fromA.first) else {
+            Issue.record("Expected a request across the new seam")
+            return
+        }
+        #expect(entry == CGPoint(x: 4, y: 302))
+        f.a.configure(layout: nil, enabled: false, now: f.t)
+        f.fromA.removeAll()
+        f.t += 0.5
+        _ = f.a.local(right, at: point, now: f.t)
+        #expect(!f.a.enabled && f.a.role == .local && f.fromA.isEmpty)
+    }
+
     @Test func dragOrGestureDoesNotSplitAcrossDesks() {
         let f = SessionFixture()
         let edge = CGPoint(x: 1199, y: 400)

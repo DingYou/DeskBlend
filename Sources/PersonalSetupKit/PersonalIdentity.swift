@@ -8,8 +8,8 @@ package struct PersonalIdentity: Equatable, Sendable {
     package let tool: String
     package let version: String
     package let build: Int
-    let minimum: String
-    let controllerSigner: String?
+    package let minimum: String
+    package let controllerSigner: String?
 
     package static func helper(in app: URL) -> URL {
         app.appendingPathComponent("Contents/Helpers/DeskBlendSetup")

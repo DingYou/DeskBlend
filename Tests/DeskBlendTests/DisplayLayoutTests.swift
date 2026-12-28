@@ -64,13 +64,13 @@ import Testing
 
     @Test func pushingAndAntiBounce() {
         let layout = DisplayLayout.arrange(local: [Self.host[0]], remote: Self.peer, side: .right)
-        var router = EdgeRouter()
+        var router = EdgeRouter(layout: layout)
         let point = CGPoint(x: 1511, y: 180)
         let delta = CGPoint(x: 5, y: 0)
-        #expect(router.push(at: point, by: delta, layout: layout, resistance: 10, now: 1) == nil)
-        #expect(router.push(at: point, by: delta, layout: layout, resistance: 10, now: 1.1) != nil)
-        #expect(router.push(at: point, by: delta, layout: layout, resistance: 0, now: 1.2) == nil)
-        #expect(router.push(at: point, by: delta, layout: layout, resistance: 1, now: 1.8) != nil)
+        #expect(router.push(at: point, by: delta, resistance: 10, now: 1) == nil)
+        #expect(router.push(at: point, by: delta, resistance: 10, now: 1.1) != nil)
+        #expect(router.push(at: point, by: delta, resistance: 0, now: 1.2) == nil)
+        #expect(router.push(at: point, by: delta, resistance: 1, now: 1.8) != nil)
     }
 
     @Test func transformedAcrossDevicesAndRestored() throws {

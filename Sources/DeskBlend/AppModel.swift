@@ -13,6 +13,7 @@ enum Page: String, CaseIterable {
     case colorSync = "色温与亮度同步"
     case input = "输入与手势"
     case exchange = "剪贴板与文件"
+    case audio = "音频共享"
     case access = "登录与唤醒"
     case permissions = "权限与诊断"
     var icon: String {
@@ -22,6 +23,7 @@ enum Page: String, CaseIterable {
         case .colorSync: "sun.horizon"
         case .input: "hand.point.up.left"
         case .exchange: "doc.on.clipboard"
+        case .audio: "waveform"
         case .access: "lock.desktopcomputer"
         case .permissions: "lock.shield"
         }
@@ -39,6 +41,7 @@ final class AppModel {
     let desk: DeskController
     let links: Connections
     let exchange: Sharing
+    let audio: AudioSharing
     let colorSync: ColorSyncController
     let brightnessSync: BrightnessSyncController
     let access: AccessCenter
@@ -126,11 +129,19 @@ final class AppModel {
     @ObservationIgnored private var activity: NSObjectProtocol?
     @ObservationIgnored private var suspended = Set<PauseReason>()
     @ObservationIgnored private var lockReported = false
+    @ObservationIgnored private var pendingResumeWake: (pin: String, after: TimeInterval, attempts: Int)?
+    @ObservationIgnored private var wakeCycleConsumed = false
     @ObservationIgnored private var deferredDiscovery = false
     private var discoveryRequested = false
     @ObservationIgnored private var retryDiscoveryAfter: TimeInterval = 0
     @ObservationIgnored private var discoveryBackoff: TimeInterval = 2
     @ObservationIgnored private var lastConsoleCheck: TimeInterval = 0
+    @ObservationIgnored private var lastTapCheck: TimeInterval = 0
+    @ObservationIgnored private var lastMaintenanceTick: TimeInterval = -.infinity
+    @ObservationIgnored private var lastServicesPause: Bool?
+    @ObservationIgnored private var cacheSystemChecks = false
+    @ObservationIgnored private var cachedConsole: ConsoleState?
+    @ObservationIgnored private var cachedSecureInput: Bool?
     private var locked: Bool { access.state != .desktop }
     private let defaults: UserDefaults
     private let device: NativeInputDevice
@@ -142,7 +153,8 @@ final class AppModel {
          eventTap: EventTap? = nil, sessionDevice: (any InputDevice)? = nil,
          readPermissions: @escaping () -> Permissions = Permissions.current,
          secureInput: @escaping () -> Bool = { DBIsSecureInput() },
-         colorSync: ColorSyncController? = nil, brightnessSync: BrightnessSyncController? = nil) {
+         colorSync: ColorSyncController? = nil, brightnessSync: BrightnessSyncController? = nil,
+         audioHardware: (any AudioHardware)? = nil) {
         self.defaults = defaults
         savedPair = defaults.bool(forKey: "hasPairedMac")
         self.readPermissions = readPermissions
@@ -161,6 +173,7 @@ final class AppModel {
         tap = eventTap ?? EventTap(marker: device.marker)
         permissions = readPermissions()
         links = connections ?? Connections(name: Host.current().localizedName ?? "我的 Mac")
+        audio = AudioSharing(links: links, defaults: defaults, hardware: audioHardware ?? CoreAudioHardware())
         self.colorSync = colorSync ?? ColorSyncController(links: links, defaults: defaults)
         self.brightnessSync = brightnessSync ?? BrightnessSyncController(links: links, defaults: defaults)
         access = AccessCenter(links: links, defaults: defaults)
@@ -209,7 +222,7 @@ final class AppModel {
         }
         exchange.permitted = { [weak self] in
             guard let self, self.access.login.managing == nil else { return false }
-            guard !self.locked, !self.secureInput() else {
+            guard !self.locked, !self.secureInputState() else {
                 self.inputInterrupted(.secure)
                 return false
             }
@@ -233,7 +246,8 @@ final class AppModel {
         desk.session.keyboard.allowed = { [weak self] in
             guard let self, self.sharing, !self.locked, !self.access.busy, !self.boot.busy,
                   !self.reopening else { return false }
-            return self.tap.isEnabled && self.permissions.ready && !self.secureInput() && self.access.console() == .desktop
+            return self.tap.isEnabled && self.permissions.ready && !self.secureInputState() &&
+                self.keyboardConsoleAllowed()
         }
         device.capsLock.permitted = { [weak self] in
             guard let session = self?.desk.session else { return false }
@@ -259,6 +273,7 @@ final class AppModel {
             self?.clearAlert()
         }
         links.onNewPairing = { [weak self] in
+            self?.pendingResumeWake = nil
             self?.rememberPair(true)
             self?.clearEdge()
             self?.saveInputChoice(false)
@@ -266,14 +281,17 @@ final class AppModel {
             self?.brightnessSync.forgetChoice()
             self?.saveExchangeChoice(.off)
             self?.colorSync.forgetChoice()
+            self?.audio.forgetChoice()
         }
         links.onTrustRevoked = { [weak self] in
+            self?.pendingResumeWake = nil
             self?.rememberPair(false)
             self?.discoveryRequested = false
             self?.deferredDiscovery = false
             self?.clearEdge()
             self?.brightnessSync.forgetChoice()
             self?.colorSync.forgetChoice()
+            self?.audio.forgetChoice()
             self?.clearSharingChoices(nil)
         }
         links.onRequest = { [weak self] peer in
@@ -296,8 +314,8 @@ final class AppModel {
         }
         desk.inputAllowed = { [weak self] in
             guard let self, self.sharing, !self.locked, self.canReceiveDuringSetup else { return false }
-            if self.secureInput() && !self.permissions.secure { self.inputInterrupted(.secure) }
-            if self.permissions.secure && self.access.console() != .desktop {
+            if self.secureInputState() && !self.permissions.secure { self.inputInterrupted(.secure) }
+            if self.permissions.secure && self.consoleState() != .desktop {
                 self.updateConsole()
                 return false
             }
@@ -328,6 +346,30 @@ final class AppModel {
     }
 
     var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    private func consoleState() -> ConsoleState {
+        if cacheSystemChecks, let cachedConsole { return cachedConsole }
+        let value = access.console()
+        if cacheSystemChecks { cachedConsole = value }
+        return value
+    }
+
+    private func secureInputState() -> Bool {
+        if cacheSystemChecks, let cachedSecureInput { return cachedSecureInput }
+        let value = secureInput()
+        if cacheSystemChecks { cachedSecureInput = value }
+        return value
+    }
+
+    private func keyboardConsoleAllowed() -> Bool {
+        // The desktop loop refreshes access.state on the existing 0.5 second
+        // active-console cadence. Reuse it between refreshes, while direct
+        // event callbacks retain a live check for an immediate lock boundary.
+        if cacheSystemChecks, now - lastConsoleCheck < 0.5 {
+            return access.state == .desktop
+        }
+        return consoleState() == .desktop
+    }
     var running: Bool { links.state != .idle || discoveryRequested }
     var waitingForIdentity: Bool { discoveryRequested && identity == nil && links.controllerIdentity == nil }
     var hasPair: Bool { links.trusted != nil || savedPair }
@@ -344,13 +386,25 @@ final class AppModel {
         if hasPair { return links.dialing ? "正在重新连接" : "等待这台 Mac 上线" }
         return links.available.isEmpty ? "正在查找附近的 Mac" : "选择要配对的 Mac"
     }
-    var latencyText: String {
-        if let ms = access.control.roundTripMS { return Latency.format(ms) + " ms" }
-        guard links.online != nil else { return "—" }
-        if links.latency.samples.isEmpty { return "测量中" }
-        if let value = links.latency.current(now: timestamp) { return Latency.format(value) + " ms" }
-        return "—"
+    enum LatencyReading: Equatable {
+        case unavailable, measuring, measured(Double)
+
+        var text: String {
+            switch self {
+            case .unavailable: "—"
+            case .measuring: "测量中"
+            case .measured(let ms): Latency.format(ms) + " ms"
+            }
+        }
     }
+    var latencyReading: LatencyReading {
+        if let ms = access.control.roundTripMS { return .measured(ms) }
+        guard links.online != nil else { return .unavailable }
+        if links.latency.samples.isEmpty { return .measuring }
+        if let value = links.latency.current(now: timestamp) { return .measured(value) }
+        return .unavailable
+    }
+    var latencyText: String { latencyReading.text }
     var serviceTitle: String {
         if access.control.active { return "正在受限输入" }
         if access.loginConnected { return "登录窗口已连接" }
@@ -375,6 +429,7 @@ final class AppModel {
     }
 
     func launch() {
+        if !links.localTest { audio.recover() }
         updateConsole()
         refreshPermissions()
         refreshNotifications()
@@ -389,7 +444,7 @@ final class AppModel {
                 let exchanging = self?.exchange.link.ready == true || self?.brightnessSync.direction == .source ||
                     self?.access.wake.watching == true ||
                     self?.lockEdge.pending == true || (self?.access.edgeLockEnabled == true && self?.access.control.offer != nil)
-                try? await Task.sleep(for: .milliseconds(active ? 50 : exchanging ? 110 : 350))
+                try? await Task.sleep(for: .milliseconds(active ? 50 : exchanging ? 110 : 500))
                 guard !Task.isCancelled else { break }
                 self?.advance()
             }
@@ -400,6 +455,8 @@ final class AppModel {
         clearPermissionReview()
         colorSync.terminate()
         brightnessSync.terminate()
+        audio.terminate()
+        pendingResumeWake = nil
         discoveryRequested = false
         inputRequested = false
         stopSharing(nil)
@@ -448,6 +505,7 @@ final class AppModel {
             loadExchangeChoice()
             colorSync.loadChoice()
             brightnessSync.loadChoice()
+            audio.loadChoice()
         } catch { notice = error.localizedDescription }
     }
 
@@ -466,6 +524,7 @@ final class AppModel {
     }
     func stopDiscovery() {
         stopAllSharing()
+        pendingResumeWake = nil
         access.wake.reset()
         access.stopLoginSearch()
         deferredDiscovery = false
@@ -537,7 +596,7 @@ final class AppModel {
         guard !locked else { return }
         updateConsole()
         guard !locked else { return }
-        switch secureInput() ? .secure : cause {
+        switch secureInputState() ? .secure : cause {
         case .gesture:
             desk.session.stop(now: now)
             recordInputIssue("未能解析手势，已返回本机。可再次跨屏。")
@@ -566,9 +625,9 @@ final class AppModel {
     }
 
     private func desktopReady(receiving: Bool = false) -> Bool {
-        guard !locked, receiving || !secureInput(), receiving ? canReceiveDuringSetup : !access.busy,
+        guard !locked, receiving || !secureInputState(), receiving ? canReceiveDuringSetup : !access.busy,
               (!boot.busy || (receiving && desk.session.role == .receiving)), !reopening,
-              access.console() == .desktop else { return false }
+              consoleState() == .desktop else { return false }
         // Closing the restricted window is not evidence of an unlocked peer.
         if waitingForPeerDesktop {
             guard !desk.peerScreens.isEmpty, access.control.offer == nil else { return false }
@@ -792,6 +851,7 @@ final class AppModel {
         if access.edgeLockEnabled { setEdgeLock(false) }
         colorSync.disable()
         brightnessSync.disable()
+        audio.disable()
         clearSharingChoices(reason)
     }
 
@@ -826,16 +886,27 @@ final class AppModel {
 
     enum PauseReason { case sleep, display, inactive }
     func suspend(_ reason: PauseReason = .sleep) {
+        if reason == .sleep || reason == .display {
+            pendingResumeWake = nil
+            wakeCycleConsumed = false
+        }
         suspended.insert(reason)
         updateConsole()
         updateDisplaySleep()
     }
     func resume(_ reason: PauseReason = .sleep) {
+        let wasSuspended = suspended.contains(reason)
         suspended.remove(reason)
         updateConsole()
         updateDisplaySleep()
         refreshPermissions()
         desk.updateScreens(Monitor.current())
+        if wasSuspended, reason != .inactive, !wakeCycleConsumed {
+            wakeCycleConsumed = true
+            if access.wake.resumeWake != .off, let pin = links.trusted?.pin {
+                pendingResumeWake = (pin, now + 0.75, 0)
+            }
+        }
     }
     private func updateDisplaySleep() {
         access.wake.displaySleep(!suspended.contains(.inactive) && !suspended.isEmpty)
@@ -846,7 +917,7 @@ final class AppModel {
     }
     func updateConsole() {
         lastConsoleCheck = now
-        let console = access.console()
+        let console = consoleState()
         var state = suspended.isEmpty ? console : .unavailable
         if lockReported && state == .desktop { state = .unavailable }
         guard access.state != state else { return }
@@ -854,7 +925,7 @@ final class AppModel {
         stopSharing(nil)
         cable = nil
         access.setConsole(state)
-        suspendDisplays(state != .desktop || access.busy || boot.busy)
+        suspendDesktopServices(state != .desktop || access.busy || boot.preparingTerminal)
         if state == .desktop && (inputRequested || exchangeChoice != .off) { refreshPermissions() }
         if state == .desktop && deferredDiscovery {
             deferredDiscovery = false
@@ -865,11 +936,11 @@ final class AppModel {
 
     var canUseTerminal: Bool {
         desktopControl != nil && !access.busy && !probe.isActive &&
-        !exchange.transferringFiles && !exchange.clipboard.transferring && !secureInput()
+        !exchange.transferringFiles && !exchange.clipboard.transferring && !secureInputState()
     }
 
     var desktopControl: SetupControl? {
-        guard !locked, access.console() == .desktop, !reopening,
+        guard !locked, consoleState() == .desktop, !reopening,
               !access.receiver.active, !access.control.engaged else { return nil }
         if desk.session.role == .local { return .local }
         guard desk.session.role == .receiving, sharing, inputRequested, permissions.canReceive,
@@ -887,17 +958,17 @@ final class AppModel {
     }
 
     private func loginSetupBlocker(_ action: PersonalAction) -> String? {
-        if locked || access.console() != .desktop { return "请先解锁本机。" }
+        if locked || consoleState() != .desktop { return "请先解锁本机。" }
         if access.busy { return "请先结束受限输入或等待登录服务操作完成。" }
         if exchange.transferringFiles { return "请等整批文件传完，或在「剪贴板与文件」取消传输。" }
         if boot.busy || reopening { return "请等待其他授权操作或应用重开结束。" }
         if desktopControl == nil { return "请在此桌面操作，或由已配对的 Mac 接管此桌面。" }
-        if permissions.secure || secureInput() { return "请先离开密码输入框或结束安全输入。" }
+        if permissions.secure || secureInputState() { return "请先离开密码输入框或结束安全输入。" }
         return nil
     }
 
     private func pauseForLoginSetup() {
-        suspendDisplays(true)
+        suspendDesktopServices(true)
         guard access.login.keepsSetupInput else { stopSharing(nil, forSetup: true); return }
         // Keep only the paired desktop path alive, including heartbeat and escape.
         cancelEdge()
@@ -914,7 +985,7 @@ final class AppModel {
     private func finishLoginSetup() {
         let previous = pausedProbe
         pausedProbe = nil
-        suspendDisplays(locked || access.busy || boot.busy || reopening)
+        suspendDesktopServices(locked || access.busy || boot.preparingTerminal || reopening)
         refreshPermissions()
         guard desktopReady(), !permissions.secure else { windowProbe.stop(); return }
         windowProbe.resume(now: now)
@@ -928,7 +999,7 @@ final class AppModel {
     }
 
     func wakePeer() {
-        guard !locked, !secureInput(), !access.busy else { return }
+        guard !locked, !secureInputState(), !access.busy else { return }
         access.wake.request(now: now)
         onUpdate?()
     }
@@ -938,9 +1009,35 @@ final class AppModel {
             access.wake.remember(layout, now: now)
         }
     }
+    func autoResumeWake(_ mode: ResumeWakeMode) {
+        guard access.wake.setResumeWake(mode) else {
+            notice = links.error ?? "无法保存唤醒联动设置。"
+            onUpdate?()
+            return
+        }
+        pendingResumeWake = nil
+        onUpdate?()
+    }
     private func clearEdge() {
         lastLayout = nil
         lockEdge.reset()
+    }
+
+    private func processResumeWake(_ time: TimeInterval) {
+        guard let pending = pendingResumeWake, time >= pending.after else { return }
+        let wake = access.wake
+        guard wake.resumeWake != .off, links.trusted?.pin == pending.pin,
+              wake.status != .waiting, !wake.loginConnected else { pendingResumeWake = nil; return }
+        guard !locked, consoleState() == .desktop, !secureInputState(), !access.busy,
+              !boot.busy, !reopening else { return }
+        wake.request(now: time, onResume: true)
+        pendingResumeWake = nil
+        // Allow the cable and the peer's display report to recover after sleep.
+        // Failed LAN sends use the coordinator's longer broadcast cooldown.
+        if wake.status != .waiting, pending.attempts < 2 {
+            let delay: TimeInterval = wake.status == .noRoute || wake.status == .failed ? 10 : 2
+            pendingResumeWake = (pending.pin, time + delay, pending.attempts + 1)
+        }
     }
 
     func setEdgeLock(_ enabled: Bool) {
@@ -972,7 +1069,7 @@ final class AppModel {
               !wake.loginConnected, !access.busy, !boot.busy, !reopening, !probe.isActive, !windowProbe.active,
               !exchange.transferringFiles, !exchange.clipboard.transferring, desk.session.role == .local,
               let layout = lastLayout?.layout ?? wake.savedLayout, layout.local == desk.screens,
-              NSEvent.pressedMouseButtons == 0, !secureInput(), access.console() == .desktop,
+              NSEvent.pressedMouseButtons == 0, !secureInputState(), consoleState() == .desktop,
               let front = NSWorkspace.shared.frontmostApplication?.processIdentifier,
               let point = CGEvent(source: nil)?.location else { lockEdge.reset(); return }
         let count = [CGEventType.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
@@ -1003,8 +1100,8 @@ final class AppModel {
     }
 
     func prepareController() -> TrustedPeer? {
-        guard access.login.managing == nil, !locked, !secureInput(), desk.session.role == .local, access.control.offer != nil,
-              let peer = links.trusted, access.console() == .desktop else {
+        guard access.login.managing == nil, !locked, !secureInputState(), desk.session.role == .local, access.control.offer != nil,
+              let peer = links.trusted, consoleState() == .desktop else {
             notice = "请确认本机已解锁，并等待对端允许受限输入。"
             return nil
         }
@@ -1049,7 +1146,7 @@ final class AppModel {
         let wantsShare = inputRequested && !probeIntercept && permissions.canReceive &&
             links.online != nil && links.online?.pin == links.trusted?.pin &&
             Monitor.validGroup(desk.screens) && desktopReady(receiving: true)
-        let capture = !permissions.secure && !secureInput()
+        let capture = !permissions.secure && !secureInputState()
         desk.session.setLocalCapture(capture, now: now)
         let active = (wantsShare || probeIntercept) && capture
         let mode: EventTap.Mode = active ? .share : .probe
@@ -1102,24 +1199,46 @@ final class AppModel {
         return desk.session.local(frame, at: point, now: now, captured: tap.capturedAt)
     }
 
-    private func suspendDisplays(_ pause: Bool) {
+    private func suspendDesktopServices(_ pause: Bool) {
+        guard lastServicesPause != pause else { return }
+        lastServicesPause = pause
         colorSync.suspend(pause)
         brightnessSync.suspend(pause)
+        audio.suspend(pause)
     }
 
     private func advance() {
         let time = now
-        if time - lastConsoleCheck >= 0.3 { updateConsole() }
-        access.tick()
-        suspendDisplays(locked || access.busy || boot.busy || reopening)
-        colorSync.tick(now: time)
-        brightnessSync.tick(now: time)
+        let active = sharing || tap.mode != nil || access.busy
+        let exchanging = exchange.link.ready || brightnessSync.direction == .source ||
+            access.wake.watching || lockEdge.pending ||
+            (access.edgeLockEnabled && access.control.offer != nil)
+        cacheSystemChecks = true
+        cachedConsole = nil
+        cachedSecureInput = nil
+        if time - lastConsoleCheck >= (active || exchanging ? 0.5 : 1.0) { updateConsole() }
+        access.beginTick(console: access.state)
+        defer {
+            access.endTick()
+            cacheSystemChecks = false
+            cachedConsole = nil
+            cachedSecureInput = nil
+        }
+        let maintenanceDue = time - lastMaintenanceTick >= 0.1
+        if maintenanceDue {
+            lastMaintenanceTick = time
+            access.tick()
+            processResumeWake(time)
+            colorSync.tick(now: time)
+            brightnessSync.tick(now: time)
+            windowProbe.advance(now: time)
+        }
+        suspendDesktopServices(locked || access.busy || boot.preparingTerminal || reopening)
         trackWake(time)
-        if (tap.mode != nil || exchange.link.local != .off) && secureInput() {
+        if (tap.mode != nil || exchange.link.local != .off) && secureInputState() {
             inputInterrupted(.secure)
-        } else if !locked && exchange.link.local != .off { exchange.tick() }
-        windowProbe.advance(now: time)
-        if time - lastPermissions >= (inputRequested && !locked ? 0.45 : 2.0) {
+        } else if !locked && exchange.link.local != .off { exchange.tick(now: time) }
+        if time - lastPermissions >= (inputRequested && !locked ? 1.0 : (active || exchanging ? 2.0 : 3.0)) {
             // A wake notification can be the last one even if NSScreen was
             // still empty when it arrived. Resample only while unavailable.
             if inputRequested && !locked && !Monitor.validGroup(desk.screens) {
@@ -1127,7 +1246,10 @@ final class AppModel {
             }
             refreshPermissions()
         }
-        if tap.mode != nil && !tap.isEnabled { inputInterrupted(.disabled) }
+        if tap.mode != nil && time - lastTapCheck >= 1.0 {
+            lastTapCheck = time
+            if !tap.refreshEnabled() { inputInterrupted(.disabled) }
+        }
         if probe.isActive {
             probe.advance(now: time, allowed: permissions.listen && !permissions.secure)
             if let until = probe.until {

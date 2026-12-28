@@ -33,7 +33,8 @@ if [ -n "$controller_signer" ]; then
         exit 0
     fi
     codesign --force --options runtime --timestamp=none --keychain "$controller_keychain" \
-        --sign "$controller_identity" --identifier local.deskblend.DeskBlend "$bundle"
+        --sign "$controller_identity" --identifier local.deskblend.DeskBlend \
+        --entitlements Resources/DeskBlend.entitlements "$bundle"
     expected="identifier \"local.deskblend.DeskBlend\" and certificate leaf = H\"$controller_identity\""
     actual="$(codesign -dr - "$bundle" 2>&1 | sed -n 's/^designated => //p')"
     [ "$actual" = "$expected" ] || { echo "Unexpected controller requirement: $actual" >&2; exit 1; }

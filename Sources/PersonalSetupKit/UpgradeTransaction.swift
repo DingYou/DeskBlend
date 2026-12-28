@@ -11,7 +11,7 @@ extension PersonalPlan {
     /// background executable is replaced until the original service validates
     /// its grant and is stopped.
     package var transitionPins: PersonalPins? {
-        guard primary == .upgrade, let installed, installed.complete else { return nil }
+        guard let installed, installed.complete else { return nil }
         let pins = PersonalPins(controller: identity.pins.controller, daemon: installed.pins.daemon,
                                 agent: installed.pins.agent)
         return pins.valid ? pins : nil
@@ -33,9 +33,10 @@ package struct UpgradeTransaction {
     func confirm(_ step: UpgradeStep) throws {
         switch (step, try exchange(step)) {
         case (.prepare, .ready), (.retire, .cleared): return
+        case (_, .cancelled): throw UpgradeFailure(.session)
         case (_, .denied): throw UpgradeFailure(.owner)
         case (_, .unavailable): throw UpgradeFailure(.oldService)
-        case (.retire, .failed): throw UpgradeFailure(.revoke)
+        case (.retire, .failed): throw UpgradeFailure(.grant)
         default: throw UpgradeFailure(.handoff)
         }
     }

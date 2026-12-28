@@ -16,8 +16,6 @@ keychain_list=()
 while IFS= read -r listed_keychain; do
     [[ -n $listed_keychain ]] && keychain_list+=("$listed_keychain")
 done < <(security list-keychains -d user | sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//')
-mountpoint="$scratch/mount"
-mounted=no
 cleanup() {
     if [[ -f "$keychain" ]]; then
         if ((${#keychain_list[@]})); then
@@ -25,7 +23,6 @@ cleanup() {
         fi
         security delete-keychain "$keychain"
     fi
-    if [[ $mounted == yes ]]; then hdiutil detach "$mountpoint" || return 1; fi
     rm -rf "$scratch"
 }
 trap cleanup EXIT
@@ -87,28 +84,9 @@ requirement="certificate leaf = H\"$certificate_identity\""
 identity='DeskBlend Local Code Signing'
 sign() { codesign --force --timestamp=none --keychain "$keychain" --sign "$identity" "$@"; }
 umask 022
-sign --options runtime --identifier local.deskblend.DeskBlend "$app"
+sign --options runtime --identifier local.deskblend.DeskBlend --entitlements Resources/DeskBlend.entitlements "$app"
 expected="identifier \"local.deskblend.DeskBlend\" and $requirement"
 actual=$(codesign -dr - "$app" 2>&1 | sed -n 's/^designated => //p')
 [[ "$actual" == "$expected" ]] || fail "Unexpected designated requirement."
 codesign --verify --deep --strict -R="$expected" "$app"
-install -m 644 README.md "$volume/使用说明.md"
-ln -s /Applications "$volume/Applications"
-
-name="DeskBlend-$(read_plist "$info" CFBundleShortVersionString)-macOS-$(read_plist "$info" LSMinimumSystemVersion).dmg"
-# Creating directly from a folder can fail to mount the temporary volume.
-mkdir "$mountpoint"
-hdiutil create -size 128m -volname DeskBlend -fs HFS+ "$scratch/blank.dmg"
-hdiutil attach -nobrowse -mountpoint "$mountpoint" "$scratch/blank.dmg"
-mounted=yes
-ditto "$volume" "$mountpoint"
-codesign --verify --deep --strict -R="$requirement" "$mountpoint/DeskBlend.app"
-hdiutil detach "$mountpoint"
-mounted=no
-hdiutil convert "$scratch/blank.dmg" -format UDZO -o "$scratch/$name"
-sign --identifier local.deskblend.DeskBlend.dmg "$scratch/$name"
-codesign --verify --strict -R="$requirement" "$scratch/$name"
-hdiutil verify "$scratch/$name"
-mkdir -p dist
-mv "$scratch/$name" dist/
-(cd dist && shasum -a 256 "$name" | tee "$name.sha256")
+bash Scripts/package-dmg.sh "$app" "$keychain"

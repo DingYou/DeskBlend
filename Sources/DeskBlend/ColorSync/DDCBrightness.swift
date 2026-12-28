@@ -223,12 +223,17 @@ enum DDCBrightness {
             return edidIdentity(bytes)
         }
 
-        func current(_ screen: ColorScreen, expected: Identity) -> Bool {
+        func sameRoute(_ screen: ColorScreen, expected: Identity) -> Bool {
             guard screen.isCurrent, DDCBrightness.identity(screen) == expected,
                   let match = IORegistryEntryIDMatching(path) else { return false }
             let proxy = IOServiceGetMatchingService(kIOMainPortDefault, match)
             guard proxy != IO_OBJECT_NULL else { return false }
-            defer { IOObjectRelease(proxy) }
+            IOObjectRelease(proxy)
+            return true
+        }
+
+        func current(_ screen: ColorScreen, expected: Identity) -> Bool {
+            guard sameRoute(screen, expected: expected) else { return false }
             if identity.hardware == nil { return identity.location != nil && identity.location == expected.location }
             guard let live = Self.identify(av, api: api) else { return false }
             return live.hardware == identity.hardware && live.serial == identity.serial
@@ -259,6 +264,22 @@ enum DDCBrightness {
         }
     }
 
+    // The P2422HE can ignore isolated Sets even when IOKit reports success.
+    // Keep the pair under the bus lock, without a Get or EDID read in between.
+    static func sendLevel(_ value: UInt16, to screen: ColorScreen, allowed: () -> Bool,
+                          sameRoute: () -> Bool, send: (UInt16) -> IOReturn) -> BrightnessPort.Write {
+        let count = screen.isDellP2422HE ? 2 : 1
+        for index in 0..<count {
+            usleep(10_000)
+            if index > 0, !sameRoute() { return .identity }
+            // A cancelled second Set still leaves the first one to verify.
+            guard allowed() else { return index == 0 ? .cancelled : .sent }
+            let status = send(value)
+            guard status == KERN_SUCCESS else { return .failed(status) }
+        }
+        return .sent
+    }
+
     static func open(_ screen: ColorScreen, attached: [ColorScreen]) -> Result<BrightnessPort, BrightnessIssue> {
         guard let api else { return .failure(.unavailable) }
         guard screen.isCurrent, attached.filter({ $0.id == screen.id }).count == 1 else { return .failure(.identity) }
@@ -284,11 +305,8 @@ enum DDCBrightness {
             let result: BrightnessPort.Write = bus.withLock {
                 guard let value = UInt16(exactly: target), sink.current(screen, expected: expected)
                 else { return .identity }
-                // Space the Set request from the preceding display transaction.
-                usleep(10_000)
-                guard allowed() else { return .cancelled }
-                let status = sink.send(value)
-                return status == KERN_SUCCESS ? .sent : .failed(status)
+                return sendLevel(value, to: screen, allowed: allowed,
+                                 sameRoute: { sink.sameRoute(screen, expected: expected) }) { sink.send($0) }
             }
             // Let the other panel use the bus while this one settles.
             switch result {

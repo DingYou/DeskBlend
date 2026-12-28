@@ -1,4 +1,5 @@
 import AppKit
+import AudioBridge
 import SwiftUI
 import UserNotifications
 
@@ -13,6 +14,9 @@ struct DeskBlendApp {
     }
 
     @MainActor static func main() {
+        if CommandLine.arguments.dropFirst().elementsEqual(["--audio-microphone"]) {
+            exit(DBAudioPublisherMain())
+        }
         if CommandLine.arguments.contains(PermissionProbe.argument) {
             exit(PermissionProbe.encode(.current()))
         }
@@ -29,6 +33,16 @@ struct DeskBlendApp {
             exit(Diagnostics.run() ? EXIT_SUCCESS : EXIT_FAILURE)
         }
         let app = NSApplication.shared
+        if Bundle.main.object(forInfoDictionaryKey: "DeskBlendPersonal") as? Bool == true {
+            let update = LocalUpdate(source: Bundle.main.bundleURL.resolvingSymlinksInPath(),
+                                     target: LocalUpdate.installed)
+            if update.shouldOffer {
+                let installer = UpdateController(update)
+                app.delegate = installer
+                withExtendedLifetime(installer) { app.run() }
+                return
+            }
+        }
         let delegate = AppDelegate()
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
@@ -48,6 +62,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private static let cableID = "deskblend.cable"
     private static let pairAction = "deskblend.start"
     private static let ignoreAction = "deskblend.ignore"
+    private var statusImages: [String: NSImage] = [:]
+    private weak var statusButton: NSButton?
+    private var displayedStatus: Status?
+
+    private struct Status: Equatable {
+        let symbol: String
+        let title: String
+        let peer: String?
+        let route: String?
+        let microphone: Bool
+        let showLatency: Bool
+        let latency: AppModel.LatencyReading
+    }
 
     init(model: AppModel? = nil) {
         self.model = model
@@ -185,6 +212,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let model else { return .terminateNow }
+        let update = UpdateRequest(directory: LocalUpdate.workDirectory(for: Bundle.main.bundleURL), pid: getpid())
+        if update.shouldDelay(model) { return .terminateCancel }
         model.terminate()
         let cleanup = model.exchange.files.cleanup
         guard cleanup.pending else { return .terminateNow }
@@ -238,22 +267,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
 
     private func updateStatus() {
         guard let button = item?.button else { return }
-        Self.configureStatusButton(button, model: model)
+        configureStatusButton(button)
     }
 
-    static func configureStatusButton(_ button: NSButton, model: AppModel) {
+    func configureStatusButton(_ button: NSButton) {
+        guard let model else { return }
         let symbol: String = switch model.desk.session.role {
         case .driving: "cursorarrow.motionlines"
         case .receiving: "arrow.down.left.and.arrow.up.right"
         default: model.links.confirmation != nil || model.cable != nil ? "bell.badge" : "display.2"
         }
-        if button.image?.name() != symbol {
-            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "DeskBlend")
+        let peer = model.links.online
+        let status = Status(symbol: symbol, title: peer == nil ? model.serviceTitle : model.sessionTitle,
+                            peer: peer?.name, route: peer?.route.kind.rawValue,
+                            microphone: model.audio.report.recording, showLatency: model.showLatency,
+                            latency: model.showLatency || peer != nil ? model.latencyReading : .unavailable)
+        guard button !== statusButton || status != displayedStatus else { return }
+        statusButton = button
+        displayedStatus = status
+        let image = statusImages[symbol] ?? {
+            let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "DeskBlend")!
+            statusImages[symbol] = image
+            return image
+        }()
+        if button.image !== image {
+            button.image = image
         }
-        let text = model.showLatency ? " " + model.latencyText : ""
+        let latency = status.latency.text
+        let text = (status.microphone ? " ●" : "") + (status.showLatency ? " " + latency : "")
         if button.title != text { button.title = text }
-        button.toolTip = [model.links.online == nil ? model.serviceTitle : model.sessionTitle, model.links.online?.name, model.links.online?.route.kind.rawValue,
-                          model.links.online == nil ? nil : model.latencyText].compactMap { $0 }.joined(separator: " · ")
+        let toolTip = [status.title, status.peer, status.route, status.microphone ? "正在共享本机麦克风" : nil,
+                       peer == nil ? nil : latency].compactMap { $0 }.joined(separator: " · ")
+        if button.toolTip != toolTip { button.toolTip = toolTip }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -307,6 +352,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
         if !model.inputRequested && !model.probe.isActive { add("开启输入共享", #selector(enableInput)) }
         if model.inputRequested { add("关闭输入共享", #selector(disableInput)) }
+        add("音频共享…", #selector(openAudio))
+        if model.audio.enabled(.input) {
+            if model.audio.report.recording { add("正在共享本机麦克风") }
+            add(model.audio.muted ? "取消共享麦克风静音" : "静音共享麦克风", #selector(toggleMicrophone))
+        }
         let files = model.exchange.files
         menuTransfer = files.active.first?.offer.id ?? files.waitingOffer
         if menuTransfer != nil {
@@ -316,7 +366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
             add("剪贴板与文件…", #selector(openExchange))
         }
         if model.inputRequested || model.probe.isActive || model.exchangeChoice != .off || model.colorSync.options.enabled ||
-            model.brightnessSync.options.enabled || model.access.edgeLockEnabled {
+            model.brightnessSync.options.enabled || model.audio.anyEnabled || model.access.edgeLockEnabled {
             add(model.sharing && model.desk.session.localCapture ? "停止全部共享    ⌃⌥Esc" : "停止共享与检测", #selector(stopInput))
         }
         menu.addItem(.separator())
@@ -331,6 +381,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     @objc private func openConnection() { model.page = .connection; showWindow() }
     @objc private func openLayout() { model.page = .layout; showWindow() }
     @objc private func openColorSync() { model.page = .colorSync; showWindow() }
+    @objc private func openAudio() { model.page = .audio; showWindow() }
+    @objc private func toggleMicrophone() { model.audio.setMuted(!model.audio.muted) }
     @objc private func openExchange() { model.page = .exchange; showWindow() }
     @objc private func openAccess() { model.page = .access; showWindow() }
     @objc private func controlLogin() { model.showController() }

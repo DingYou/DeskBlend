@@ -35,16 +35,30 @@ enum PersonalAdministration {
               LoginCaller.resolve(uid: getuid()) == .manager(uid: getuid()) else { throw SetupError.unauthorized }
         let request = try PersonalRequest(action, plan: confirmed, pid: getpid(), uid: getuid())
         var listenerTask: Task<Void, Error>?
-        if let id = request.upgradeID {
-            guard let upgrade, let transition = confirmed.transitionPins else { throw UpgradeFailure(.handoff) }
+        if let id = request.handoffID {
+            guard let transition = confirmed.transitionPins else { throw UpgradeFailure(.oldService) }
+            if action == .upgrade, upgrade == nil { throw UpgradeFailure(.session) }
             let listener = try UpgradeListener(id: id)
             listenerTask = Task {
                 try await listener.run(identity: confirmed.identity) { step in
                     guard ConsoleState.current() == .desktop, !Task.isCancelled else { return .cancelled }
-                    if step == .prepare { return await upgrade.handle(step, using: nil) }
+                    if step == .prepare {
+                        if action == .upgrade {
+                            return await upgrade?.handle(step, using: nil) ?? .cancelled
+                        }
+                        return .ready
+                    }
                     let paths = PersonalPaths.system
                     guard paths.loadPins() == transition, paths.matchesJobs(), paths.matchesComponents(transition),
                           let client = LoginServiceClient(role: .controller) else { return .unavailable }
+                    if action == .uninstall {
+                        switch await client.send(.revoke) {
+                        case .status(nil): return .cleared
+                        case .denied: return .denied
+                        default: return .unavailable
+                        }
+                    }
+                    guard let upgrade else { return .cancelled }
                     return await upgrade.handle(step) { await client.send($0) }
                 }
             }

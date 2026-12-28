@@ -27,6 +27,28 @@ import Testing
         #expect(UpgradeFailure(.delete).localizedDescription != UpgradeFailure(.open).localizedDescription)
     }
 
+    @Test func sessionLossAndGrantMismatchHaveActionableDiagnostics() throws {
+        func diagnostic(_ step: UpgradeStep, _ response: UpgradeResponse) throws -> String {
+            let transaction = UpgradeTransaction(exchange: { _ in response }, verify: {})
+            do { try transaction.confirm(step) }
+            catch let failure as UpgradeFailure {
+                let reply = PersonalReply.diagnostic(failure)
+                try #require(PersonalReply.decode(reply.encoded) == reply && reply.encoded.count < 2048)
+                return failure.localizedDescription
+            }
+            Issue.record("Invalid handoff was accepted")
+            return ""
+        }
+        let session = try diagnostic(.prepare, .cancelled)
+        let mismatch = try diagnostic(.retire, .failed)
+        let channel = UpgradeFailure(.handoff).localizedDescription
+        #expect(session.contains("解锁") && session.contains("控制"))
+        #expect(mismatch.contains("配对") && mismatch.contains("连接模式") && !mismatch.contains("撤销"))
+        #expect(!channel.contains("解锁") && channel.contains("安装工具"))
+        #expect(try diagnostic(.retire, .denied).contains("管理员"))
+        #expect(try diagnostic(.retire, .unavailable).contains("原登录服务"))
+    }
+
     @Test func aNewControllerCannotUseTheUnchangedReceipt() throws {
         let f = try SetupFixture()
         let old = try f.payload(16).0
@@ -35,7 +57,9 @@ import Testing
         #expect(f.paths.loadPins()?.controller != next.pins.controller)
         let plan = try PersonalInventory(paths: f.paths).plan(for: next.identity)
         f.jobs.failRetirement = true
-        #expect(throws: SetupError.keychain) { try f.installer.apply(.upgrade, payload: next, confirmed: plan) }
+        #expect(throws: UpgradeFailure(.verify, status: -25244, restored: true)) {
+            try f.installer.apply(.upgrade, payload: next, confirmed: plan)
+        }
         #expect(f.paths.loadPins() == old.pins && f.jobs.active)
     }
 
@@ -62,6 +86,37 @@ import Testing
         try server.send(UpgradeResponse.cancelled.rawValue)
         #expect(try client.readByte() == UpgradeResponse.cancelled.rawValue)
         #expect(throws: UpgradeFailure.self) { try UpgradeSocket.connect(id: UUID()) }
+    }
+
+    @Test(.serialized, arguments: [UpgradeResponse.cleared, .cancelled, .denied, .failed, .unavailable])
+    func installerCanVerifyPeerAfterFinalReply(_ reply: UpgradeResponse) async throws {
+        let id = UUID(), listener = try UpgradeSocket.listen(id: id)
+        let responder: Task<Void, Error>
+        do {
+            let installer = try UpgradeSocket.connect(id: id)
+            responder = Task.detached {
+                let app = try #require(try listener.acceptClient())
+                try app.sendReply(.ready)
+                try app.sendReply(reply)
+            }
+            #expect(try installer.readByte() == UpgradeResponse.ready.rawValue)
+            #expect(try installer.readByte() == reply.rawValue)
+            // The app has sent its final answer, but the installer must still
+            // be able to recheck the controller after stopping the old job.
+            try await Task.sleep(for: .milliseconds(20))
+            #expect(try installer.peer().pid == getpid())
+        }
+        try await responder.value
+    }
+
+    @Test func revokingActionsCarryAProtectedHandoffID() throws {
+        let f = try SetupFixture()
+        let current = try f.payload(19).0
+        _ = try f.installer.apply(current)
+        let plan = try PersonalInventory(paths: f.paths).plan(for: current.identity)
+        let uninstall = try PersonalRequest(.uninstall, plan: plan, pid: getpid(), uid: getuid())
+        #expect(uninstall.handoffID != nil && uninstall.upgradeID == nil)
+        #expect(try PersonalRequest(arguments: uninstall.arguments) == uninstall)
     }
 
     @Test func confirmsTheRunningSignedToolWithoutAccessToItsPrivateDirectory() throws {
@@ -95,10 +150,10 @@ import Testing
         let origin = SetupControl.remote(UUID(), pin, .auto)
         var current: SetupControl? = origin
         func session() -> ServiceUpgrade {
-            ServiceUpgrade(origin: origin, valid: { current == origin })
+            ServiceUpgrade(origin: origin, matchesGrant: { $0 == store.value?.profile }, valid: { current == origin })
         }
         var clock: TimeInterval = 1
-        let expired = ServiceUpgrade(origin: origin, now: { clock }, valid: { true })
+        let expired = ServiceUpgrade(origin: origin, now: { clock }, matchesGrant: { _ in true }, valid: { true })
         #expect(await expired.handle(.prepare, using: nil) == .ready)
         #expect(await expired.handle(.retire) { request in
             clock += 20
@@ -173,6 +228,35 @@ import Testing
         #expect(f.jobs.active && f.paths.matchesJobs())
     }
 
+    @Test func uninstallHandoffRevokesBeforeRemovingService() throws {
+        let f = try SetupFixture()
+        let current = try f.payload(19).0
+        _ = try f.installer.apply(current)
+        let plan = try PersonalInventory(paths: f.paths).plan(for: current.identity)
+        let store = ScratchLoginStore(), broker = LoginAuthority(store: store)
+        let owner = LoginCaller.manager(uid: getuid())
+        guard case .status(.some) = broker.handle(.grant(String(repeating: "a", count: 64), .auto), from: owner)
+        else { Issue.record("Missing initial enrollment"); return }
+        var steps = [UpgradeStep]()
+        let migration = UpgradeTransaction(exchange: { step in
+            steps.append(step)
+            if step == .prepare {
+                #expect(f.paths.loadPins() == current.pins && f.jobs.active)
+                return .ready
+            }
+            try #require(f.paths.loadPins() == plan.transitionPins)
+            try #require(f.jobs.active && f.paths.matchesComponents(current.pins))
+            #expect(broker.handle(.revoke, from: owner) == .status(nil))
+            return .cleared
+        }, verify: {
+            #expect(!f.jobs.active && store.value == nil)
+        })
+        let installer = PersonalInstaller(paths: f.paths, system: f.jobs, upgrade: migration)
+        #expect(try installer.apply(.uninstall, payload: current, confirmed: plan) == .removed)
+        #expect(steps == [.prepare, .retire])
+        #expect(try f.installer.inspect() == nil && !f.jobs.active)
+    }
+
     @Test(.serialized, arguments: PersonalAction.allCases)
     @MainActor func managementKeepsTheOnlyKeyboardThroughSecureInputAndCancellation(_ action: PersonalAction) async throws {
         let (f, next) = try await SetupFixture.prepared { f in
@@ -231,13 +315,73 @@ import Testing
         #expect(b.sharing && b.inputRequested && receiver.role == .receiving && b.exchangeChoice == both)
         #expect(b.exchange.link.local == both && pair.b.trusted != nil)
     }
+    // Run the synchronous installer and async controller on opposite ends of
+    // a real socket. Only the jobs, keychain and privileged peer are simulated.
+    private static func install(_ payload: PersonalPayload, paths: PersonalPaths, plan: PersonalPlan,
+                                respond: @escaping @MainActor @Sendable (UpgradeStep) async -> UpgradeResponse)
+        async throws -> SetupResult {
+        let id = UUID(), listener = try UpgradeSocket.listen(id: id)
+        let installer = Task.detached { [socket = try UpgradeSocket.connect(id: id)] in
+            let jobs = FakeJobs()
+            jobs.active = true
+            defer { #expect(jobs.active && jobs.retired == 0) }
+            let migration = UpgradeTransaction(exchange: { step in
+                #expect(paths.loadPins() == (step == .prepare ? plan.installed?.pins : plan.transitionPins))
+                try socket.send(step.rawValue)
+                let reply = try #require(UpgradeResponse(rawValue: try socket.readByte()))
+                #expect(try socket.peer().pid == getpid())
+                return reply
+            }, verify: {
+                let peer = try socket.peer()
+                #expect(!jobs.active && peer.pid == getpid())
+            })
+            return try PersonalInstaller(paths: paths, system: jobs, upgrade: migration)
+                .apply(.upgrade, payload: payload, confirmed: plan)
+        }
+        let app = Task.detached {
+            let socket = try #require(try listener.acceptClient())
+            for step in [UpgradeStep.prepare, .retire] {
+                try #require(try socket.readByte() == step.rawValue)
+                let reply = await respond(step)
+                try socket.sendReply(reply)
+                if reply != .ready { return }
+            }
+        }
+        let result = await installer.result
+        try await app.value
+        return try result.get()
+    }
+
+    @MainActor private static func configureUpgrade(_ login: LoginManagement, paths: PersonalPaths,
+                                                    next: PersonalPayload) {
+        login.inspect = {
+            guard let plan = try? PersonalInventory(paths: paths).plan(for: next.identity) else {
+                return .init(personal: true, state: .damaged)
+            }
+            return .personalInstallation(plan)
+        }
+        login.executeSetup = { [weak login] action, confirmed in
+            try #require(action == .upgrade)
+            let transfer = try #require(login?.upgrade)
+            let operation = login?.operation
+            return try await install(next, paths: paths, plan: confirmed) { step in
+                await transfer.handle(step, using: step == .retire ? operation : nil)
+            }
+        }
+    }
+
     @Test @MainActor func upgradeRetainsMatchingGrantAfterServiceReplacement() async throws {
         let (f, next) = try await SetupFixture.prepared { f in
             _ = try f.installer.apply(f.payload(16).0)
             return try f.payload(19).0
         }
+        try await Self.verifyPairedUpgrade(f, next: next)
+    }
+
+    @MainActor static func verifyPairedUpgrade(_ f: SetupFixture, next: PersonalPayload) async throws {
         let inventory = PersonalInventory(paths: f.paths)
         let plan = try inventory.plan(for: next.identity)
+        try #require(plan.primary == .upgrade && plan.installed?.pins.controller != next.pins.controller)
         let pair = try PairFixture(), left = Desktop(), right = Desktop()
         defer { pair.stop(); left.cleanUp(); right.cleanUp() }
         let a = try left.app(pair.a), b = try right.app(pair.b)
@@ -258,33 +402,91 @@ import Testing
         guard case .status(let grant?) = broker.handle(.grant(pin, .auto), from: admin)
         else { Issue.record("Missing old enrollment"); return }
         try #require(pair.b.updateAccess { $0.localLoginID = grant.id })
-        var upgraded = false
-        login.inspect = {
-            guard let state = try? inventory.plan(for: next.identity) else { return .init(personal: true, state: .damaged) }
-            return .personalInstallation(state)
+        configureUpgrade(login, paths: f.paths, next: next)
+        // Until the installer switches the receipt, the new controller cannot
+        // read the old grant even though its ID is saved in the pairing.
+        login.operation = { request in
+            guard f.paths.loadPins()?.controller == next.pins.controller else {
+                Issue.record("Controller tried to read the grant before handoff")
+                return .unavailable
+            }
+            return broker.handle(request, from: admin)
         }
-        login.operation = { broker.handle($0, from: admin) }
         await login.refresh()
         let source = try #require(login.setupControl())
         try #require(login.canManage(.upgrade))
-        let migration = UpgradeTransaction(exchange: { step in step == .prepare ? .ready : .cleared }, verify: {})
-        let installer = PersonalInstaller(paths: f.paths, system: f.jobs, upgrade: migration)
-        login.executeSetup = { action, confirmed in
-            let transfer = try #require(login.upgrade)
-            try #require(await transfer.handle(.prepare, using: nil) == .ready)
-            let result = await transfer.handle(.retire) { broker.handle($0, from: admin) }
-            try #require(result == .cleared && store.value?.profile == grant)
-            #expect(transfer.previous == grant)
-            let installed = try installer.apply(action, payload: next, confirmed: confirmed)
-            upgraded = true
-            return installed
-        }
         await login.manage(.upgrade, confirmed: plan, source: source)
-        #expect(upgraded)
-        #expect(f.paths.loadPins() == next.pins && f.jobs.active)
+        #expect(f.paths.loadPins() == next.pins && f.paths.matchesComponents(next.pins))
         #expect(login.setupNotice == SetupResult.updated.rawValue)
         #expect(store.value?.profile == grant && login.profile == grant && login.matching)
         #expect(pair.b.trusted?.access?.localLoginID == grant.id && !login.canRenew)
+    }
+
+    enum GrantCase: CaseIterable {
+        case empty, missing, unknown, wrongID, wrongPeer, wrongMode, changed, disconnected, owner, unavailable
+    }
+
+    @Test(.serialized, arguments: GrantCase.allCases)
+    @MainActor func localUpgradeChecksGrantBeforeReplacingFiles(_ scenario: GrantCase) async throws {
+        let (f, next) = try await SetupFixture.prepared { f in
+            _ = try f.installer.apply(f.payload(23).0)
+            return try f.payload(32).0
+        }
+        let inventory = PersonalInventory(paths: f.paths)
+        let plan = try inventory.plan(for: next.identity)
+        let pair = try PairFixture()
+        defer { pair.stop() }
+        try await pair.connect()
+        try await pair.pair()
+        let pin = try #require(pair.b.trusted?.pin)
+        let store = ScratchLoginStore(), broker = LoginAuthority(store: store)
+        let admin = LoginCaller.manager(uid: getuid())
+        if scenario != .empty && scenario != .missing {
+            let peer = scenario == .wrongPeer ? String(repeating: "a", count: 64) : pin
+            _ = broker.handle(.grant(peer, scenario == .wrongMode ? .direct : .auto), from: admin)
+            try #require(store.value != nil)
+        }
+        let original = store.value
+        let savedID: UUID? = switch scenario {
+        case .wrongID, .missing: UUID()
+        case .unknown: nil
+        default: original?.profile.id
+        }
+        try #require(pair.b.updateAccess { $0.localLoginID = savedID })
+        let login = LoginManagement(links: pair.b, defaults: nil)
+        login.permitted = { true }
+        Self.configureUpgrade(login, paths: f.paths, next: next)
+        var reads = 0
+        login.operation = { [weak login] request in
+            guard case .status = request else { Issue.record("Unexpected login mutation"); return .denied }
+            if f.paths.loadPins() == next.pins { return broker.handle(request, from: admin) }
+            #expect(f.paths.loadPins() == plan.transitionPins)
+            reads += 1
+            switch scenario {
+            case .owner: return .denied
+            case .unavailable: return .unavailable
+            case .changed where reads == 2: return .status(nil)
+            case .disconnected: login?.invalidateUpgrade()
+            default: break
+            }
+            return broker.handle(request, from: admin)
+        }
+        await login.refresh()
+        await login.manage(.upgrade, confirmed: plan)
+        #expect(store.value == original && pair.b.trusted?.access?.localLoginID == savedID)
+        if scenario == .empty {
+            #expect(login.setupNotice == SetupResult.updated.rawValue && !login.enrolled)
+            #expect(f.paths.loadPins() == next.pins)
+        } else {
+            let stage: UpgradeFailure.Stage = switch scenario {
+            case .owner: .owner
+            case .unavailable: .oldService
+            case .disconnected: .session
+            default: .grant
+            }
+            #expect(login.issue == UpgradeFailure(stage, restored: true).localizedDescription)
+            #expect(try inventory.plan(for: next.identity) == plan)
+        }
     }
 }
 

@@ -60,6 +60,21 @@ private enum Archive {
 }
 
 @Suite(.serialized) struct PersonalArchiveTests {
+    @Test(.serialized, .enabled(if: ProcessInfo.processInfo.environment["DESKBLEND_LOGIN_UPGRADE_ARCHIVES"] != nil),
+          arguments: ["1.2.18", "1.3.6"])
+    @MainActor func upgradesPairedServiceTo137(_ version: String) async throws {
+        let folder = try #require(ProcessInfo.processInfo.environment["DESKBLEND_LOGIN_UPGRADE_ARCHIVES"])
+        let (f, next) = try await SetupFixture.prepared { f in
+            let old = try Archive.release(version, build: version == "1.2.18" ? 23 : 31,
+                                          folder: folder, scratch: f.paths.root)
+            let next = try Archive.release("1.3.7", build: 32, folder: folder, scratch: f.paths.root)
+            try #require(old.identity.controllerSigner != nil && old.identity.controllerSigner == next.identity.controllerSigner)
+            try #require(try f.installer.apply(old) == .installed)
+            return next
+        }
+        try await ServiceUpgradeTests.verifyPairedUpgrade(f, next: next)
+    }
+
     @Test(.serialized, .enabled(if: ProcessInfo.processInfo.environment["DESKBLEND_UPGRADE_ARCHIVES"] != nil),
           arguments: ["1.2.11", "1.2.12", "1.2.12-InputRecovery", "1.2.13", "1.2.14"])
     func upgradesWithVerifiedOriginalService(_ release: String) throws {

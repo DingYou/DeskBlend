@@ -6,7 +6,7 @@ package protocol SetupSystem {
     func loaded() throws -> Bool
     func stop() throws
     func start() throws
-    func retire() throws
+    func verifyRetired() throws
 }
 
 package enum SetupResult: String, Codable, Sendable {
@@ -82,7 +82,10 @@ package struct PersonalInstaller {
         if let payload, let old, old.build > payload.identity.build { throw SetupError.newer }
         let loaded = try system.loaded()
         guard old != nil || !loaded else { throw SetupError.conflict }
-        if payload == nil && old == nil { return .absent }
+        if payload == nil && old == nil {
+            try system.verifyRetired()
+            return .absent
+        }
         if let payload, let old, old.complete, old.pins == payload.pins {
             if reloadIfCurrent {
                 try reload(wasLoaded: loaded)
@@ -101,7 +104,8 @@ package struct PersonalInstaller {
         }
 
         let migrating = confirmed?.primary == .upgrade && payload != nil
-        guard upgrade == nil || migrating else { throw SetupError.changed }
+        let uninstalling = payload == nil && confirmed != nil
+        guard upgrade == nil || migrating || uninstalling else { throw SetupError.changed }
         // System upgrades must never take the offline installer's legacy delete path.
         if migrating && paths.owner == 0 && upgrade == nil { throw UpgradeFailure(.handoff) }
         if let upgrade {
@@ -142,8 +146,9 @@ package struct PersonalInstaller {
                     try move(file, tx.appendingPathComponent("old-" + file.lastPathComponent))
                 }
             }
-            // Never delete a service-owned authorization during an upgrade.
-            if upgrade == nil { try system.retire() }
+            // A service-owned authorization must be removed by that service.
+            // The installer only verifies the result after the service stops.
+            if upgrade == nil { try system.verifyRetired() }
             guard let payload else { return .removed }
             try move(staged, paths.directory)
             try move(daemon, paths.daemonPlist)

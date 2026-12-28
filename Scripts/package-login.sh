@@ -89,7 +89,12 @@ sign_component() {
         fi
         xcrun strip -S "$executable"
     fi
-    codesign --force --options runtime "$timestamp" --sign "$identity" --identifier "$1" "$2"
+    if [ "$1" = local.deskblend.DeskBlend ]; then
+        codesign --force --options runtime "$timestamp" --sign "$identity" --identifier "$1" \
+            --entitlements Resources/DeskBlend.entitlements "$2"
+    else
+        codesign --force --options runtime "$timestamp" --sign "$identity" --identifier "$1" "$2"
+    fi
     codesign --verify --strict --verbose=2 "$2"
     if [ "$action" = --release ]; then
         team="$(codesign -dv --verbose=4 "$2" 2>&1 | sed -n 's/^TeamIdentifier=//p')"

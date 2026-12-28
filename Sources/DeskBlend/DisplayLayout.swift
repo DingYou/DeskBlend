@@ -238,9 +238,14 @@ struct DisplayLayout: Equatable, Codable, Sendable {
         settings.disabled.formIntersection(segments.map(\.edge))
     }
 
-    func crossing(point: CGPoint, movement: CGPoint) -> Crossing? {
+    var enabledSegments: [Segment] {
+        guard !settings.disabled.isEmpty else { return segments }
+        return segments.filter { !settings.disabled.contains($0.edge) }
+    }
+
+    func crossing(point: CGPoint, movement: CGPoint, through paths: [Segment]? = nil) -> Crossing? {
         guard let monitor = local.first(where: { $0.rect.hasPoint(point) }) else { return nil }
-        for segment in segments where segment.edge.local == monitor.id && !settings.disabled.contains(segment.edge) {
+        for segment in paths ?? enabledSegments where segment.edge.local == monitor.id {
             let side = segment.edge.side
             let outward = side.sign * side.axis(movement)
             let along = side.along(point)

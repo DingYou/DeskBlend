@@ -66,6 +66,7 @@ final class Transport: @unchecked Sendable {
         var batches: [Batch] = []
         var reading = false
         var delivering = false
+        let encoder = JSONEncoder()
         let cancelled = Mutex(false)
         var outstanding = 0
         init(_ connection: NWConnection, candidate: Candidate?) {
@@ -507,7 +508,7 @@ final class Transport: @unchecked Sendable {
             let pending = socket.waiting.removeFirst()
             let encoding = ProcessInfo.processInfo.systemUptime
             guard encoding - pending.queued < 0.35,
-                  let bytes = try? WireCodec.encode(pending.packet) else {
+                  let bytes = try? WireCodec.encode(pending.packet, using: socket.encoder) else {
                 close(socket, "消息已过期或过大")
                 return
             }

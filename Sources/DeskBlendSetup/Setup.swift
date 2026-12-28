@@ -11,7 +11,7 @@ private final class OfflineJobs: SetupSystem {
     func loaded() -> Bool { active }
     func start() { active = true }
     func stop() { active = false }
-    func retire() {}
+    func verifyRetired() {}
 }
 
 @main private enum Setup {

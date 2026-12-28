@@ -82,13 +82,7 @@ struct RootView: View {
                 HStack(alignment: .center) {
                     Text(contentTitle).font(.system(size: 25, weight: .bold))
                     Spacer()
-                    if model.desk.session.role != .local || model.probeIntercept {
-                        Button("停止共享") { model.stopAllSharing() }
-                            .buttonStyle(.borderedProminent).tint(.red)
-                    } else {
-                        Badge(title: model.serviceTitle,
-                              tint: model.links.online != nil ? Theme.teal : (model.running ? Theme.blue : .secondary))
-                    }
+                    SharingControl(model: model)
                 }
                 .padding(.horizontal, 28).padding(.bottom, 18).padding(.top, 41)
                 ScrollView {
@@ -110,6 +104,7 @@ struct RootView: View {
                         case .colorSync: ColorSyncPanel(model: model)
                         case .input: InputPanel(model: model)
                         case .exchange: SharingPanel(model: model)
+                        case .audio: AudioPanel(model: model)
                         case .access: AccessPanel(model: model)
                         case .permissions: PermissionsPanel(model: model)
                         }
@@ -162,14 +157,7 @@ struct RootView: View {
                 .padding(.bottom, 4)
             }
             Spacer()
-            if model.sharing {
-                VStack(alignment: .leading, spacing: 7) {
-                    Label(model.sessionTitle, systemImage: "cursorarrow.motionlines")
-                        .font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.teal)
-                    Text(model.desk.session.localCapture ? "⌃ ⌥ Esc   停止共享" : "从菜单栏停止共享")
-                        .font(.caption).foregroundStyle(.secondary)
-                }.padding(.leading, 10).padding(.bottom, 17)
-            }
+            SharingHint(model: model)
             Divider().padding(.horizontal, 6)
             HStack(spacing: 9) {
                 Image(systemName: "laptopcomputer").font(.system(size: 20)).foregroundStyle(.secondary)
@@ -183,6 +171,35 @@ struct RootView: View {
         .padding(.horizontal, 13)
         .frame(maxHeight: .infinity)
         .background(Theme.blue.opacity(scheme == .dark ? 0.04 : 0.018))
+    }
+}
+
+private struct SharingControl: View {
+    let model: AppModel
+
+    var body: some View {
+        if model.desk.session.role != .local || model.probeIntercept {
+            Button("停止共享") { model.stopAllSharing() }
+                .buttonStyle(.borderedProminent).tint(.red)
+        } else {
+            Badge(title: model.serviceTitle,
+                  tint: model.links.online != nil ? Theme.teal : (model.running ? Theme.blue : .secondary))
+        }
+    }
+}
+
+private struct SharingHint: View {
+    let model: AppModel
+
+    var body: some View {
+        if model.sharing {
+            VStack(alignment: .leading, spacing: 7) {
+                Label(model.sessionTitle, systemImage: "cursorarrow.motionlines")
+                    .font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.teal)
+                Text(model.desk.session.localCapture ? "⌃ ⌥ Esc   停止共享" : "从菜单栏停止共享")
+                    .font(.caption).foregroundStyle(.secondary)
+            }.padding(.leading, 10).padding(.bottom, 17)
+        }
     }
 }
 

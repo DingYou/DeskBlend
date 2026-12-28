@@ -199,6 +199,12 @@ final class LoginManagement {
         guard let desired = LinkMode.saved(in: defaults) else { return false }
         return grant.mode != desired
     }
+    private func matchesUpgradeGrant(_ grant: LoginProfile?, priorID: UUID?) -> Bool {
+        guard links.trusted?.access?.localLoginID == priorID else { return false }
+        guard let grant else { return priorID == nil }
+        return !retiring && !checkingMode && grant.owner == getuid() && grant.id == priorID &&
+            grant.peer == links.trusted?.pin && grant.mode == links.mode && !modeChanged(for: grant)
+    }
     private var requiresRevocation: Bool {
         guard let profile else { return false }
         return modeChanged(for: profile) || (links.controllerIdentity != nil && !matching)
@@ -296,29 +302,19 @@ final class LoginManagement {
             return
         }
         let priorID = links.trusted?.access?.localLoginID
-        var priorGrant = profile
-        let eligible = !retiring && !checkingMode
         busy = true
-        // An upgrade plan is reported before the normal enabled-state refresh
-        // can read the old broker. Query that broker once so the handoff can
-        // bind the original administrator, device and connection mode.
-        if action == .upgrade, priorGrant == nil, let operation = backend,
-           case .status(let current?) = await operation(.status) {
-            priorGrant = current
-            profile = current
-        }
         if action == .upgrade {
+            // The original receipt only trusts the old controller. Bind this
+            // session now and check the grant under the transitional receipt.
             let id = UUID()
-            upgrade = ServiceUpgrade(id: id, origin: origin) { [weak self] in
+            let peer = links.trusted?.pin
+            let mode = links.mode
+            upgrade = ServiceUpgrade(id: id, origin: origin, matchesGrant: { [weak self] grant in
+                self?.matchesUpgradeGrant(grant, priorID: priorID) == true
+            }) { [weak self] in
                 guard let self else { return false }
-                guard self.managing == .upgrade, self.upgrade?.id == id, self.permitted(),
-                      self.setupControl() == origin else { return false }
-                guard let priorGrant else { return priorID == nil }
-                return priorGrant.owner == getuid() &&
-                    priorGrant.id == priorID &&
-                    priorGrant.peer == self.links.trusted?.pin &&
-                    priorGrant.mode == self.links.mode &&
-                    !self.modeChanged(for: priorGrant)
+                return self.managing == .upgrade && self.upgrade?.id == id && self.permitted() &&
+                    self.setupControl() == origin && self.links.trusted?.pin == peer && self.links.mode == mode
             }
         }
         managementOrigin = origin
@@ -351,11 +347,8 @@ final class LoginManagement {
         busy = false
         if result == .installed || result == .updated || result == .removed {
             renewal = nil
-            let retainedGrant: LoginProfile? = if result == .updated, eligible, !retiring, !checkingMode,
-                let prior = upgrade?.previous,
-                prior.owner == getuid(), prior.id == priorID,
-                prior.peer == links.trusted?.pin, prior.mode == links.mode,
-                !modeChanged(for: prior) { prior } else { nil }
+            let retainedGrant: LoginProfile? = if result == .updated, let prior = upgrade?.previous,
+                matchesUpgradeGrant(prior, priorID: priorID) { prior } else { nil }
             profile = retainedGrant
             diagnosis = nil
             diagnosisFailed = false

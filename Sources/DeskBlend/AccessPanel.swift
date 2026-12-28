@@ -57,6 +57,14 @@ struct AccessPanel: View {
                         .disabled(!wake.automatic && (!access.settingsAllowed() || model.mode == .direct || wake.remote?.current != true ||
                                                        (model.desk.layout == nil && wake.savedLayout == nil)))
                 }
+                LabeledRow(icon: "power", title: "本机唤醒后联动对端", detail: resumeWakeDetail) {
+                    Picker("联动唤醒", selection: Binding(get: { wake.resumeWake }, set: model.autoResumeWake)) {
+                        Text("关闭").tag(ResumeWakeMode.off)
+                        Text("仅直连").tag(ResumeWakeMode.direct).disabled(!wake.canEnableResumeWake)
+                        Text("开启").tag(ResumeWakeMode.all).disabled(!wake.canEnableResumeWake)
+                    }.labelsHidden().pickerStyle(.segmented)
+                        .disabled(wake.resumeWake == .off && !wake.canEnableResumeWake)
+                }
                 Divider()
                 LabeledRow(icon: "lock.open.display", title: "滑入对端锁屏",
                            detail: "在接缝停留 0.7 秒后控制「\(peer)」主屏。点击后才发送按键，Esc 返回。需对端允许锁屏输入。") {
@@ -107,11 +115,21 @@ struct AccessPanel: View {
         }
     }
 
+    private var resumeWakeDetail: String {
+        if wake.remote?.current != true { return "请先在对端打开「允许唤醒本机」并连接一次。" }
+        switch wake.resumeWake {
+        case .off: return "「仅直连」限雷雳或 USB 直连。「开启」适用于所有连接方式。"
+        case .direct where model.mode == .lan: return "当前仅使用局域网。请在「设备连接」中允许直连。"
+        case .direct: return "需保持雷雳或 USB 直连。整机睡眠时用局域网唤醒。"
+        case .all: return "不限连接方式。整机睡眠时用局域网唤醒。"
+        }
+    }
+
     private var wakeStatus: String {
         if wake.status == .waiting { return "已发出请求，等待对端恢复…" }
-        if wake.peerDisplaySleeping { return "对端显示器正在休眠。可通过当前加密连接请求点亮。" }
-        if model.mode == .direct { return "仅有线直连模式不发送局域网广播。" }
+        if links.supportsAccess && wake.peerDisplaySleeping { return "对端显示器正在休眠。可通过当前加密连接请求点亮。" }
         if wake.status != .idle { return wake.status.rawValue }
+        if model.mode == .direct { return "仅有线直连模式下，手动唤醒只可点亮在线设备的屏幕。" }
         if wake.remote?.current == true {
             return links.online == nil ? "已保存唤醒信息。发送后会等待 30 秒。" : "对端在线。离线后可尝试网络唤醒。"
         }

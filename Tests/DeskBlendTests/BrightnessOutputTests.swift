@@ -293,6 +293,85 @@ extension BrightnessOutputTests {
 }
 
 extension BrightnessOutputTests {
+    @Test func p2422heRequiresConsecutiveSetsBeforeReadbackForApplyAndRestore() {
+        let screen = SimulatedBacklights().screens[0]
+        let writes = Mutex([UInt16]())
+        var driver = BrightnessDriver(access: .init { screen, _ in
+            var level = 100
+            var pending: UInt16?
+            return .success(BrightnessPort(path: 1, read: {
+                pending = nil
+                return .success(.init(current: level, maximum: 100))
+            }, write: { target, allowed in
+                DDCBrightness.sendLevel(UInt16(target), to: screen, allowed: allowed, sameRoute: { true }) { value in
+                    writes.withLock { $0.append(value) }
+                    if pending == value { level = Int(value) }
+                    pending = value
+                    return 0
+                }
+            }))
+        })
+        let result = driver.apply(screen, attached: [screen], target: 168)
+        #expect(result.issue == nil && result.current == 67)
+        #expect(driver.restore() == nil)
+        #expect(writes.withLock { $0 } == [67, 67, 100, 100])
+    }
+
+    @Test func onlyDellP2422HEUsesPairedSets() {
+        func writes(_ name: String, vendor: UInt32 = 0x10ac) -> [UInt16] {
+            let screen = ColorScreen(id: "panel", displayID: 1, hardware: .init(vendor: vendor, product: 1, serial: 1),
+                                     name: name, rotation: 270, extendedRange: false)
+            var sent: [UInt16] = []
+            _ = DDCBrightness.sendLevel(95, to: screen, allowed: { true }, sameRoute: { true }) { value in
+                sent.append(value)
+                return 0
+            }
+            return sent
+        }
+        #expect(writes("DELL P2422HE (2)") == [95, 95])
+        #expect(writes("DELL P2422HEPlus") == [95])
+        #expect(writes("P2422HE", vendor: 1) == [95])
+    }
+
+    @Test func pairedSetsRecheckPermissionAndRouteBetweenPackets() {
+        let screen = SimulatedBacklights().screens[0]
+        var sent: [UInt16] = []
+        let stopped = DDCBrightness.sendLevel(67, to: screen, allowed: { false }, sameRoute: { true }) { value in
+            sent.append(value)
+            return 0
+        }
+        #expect(sent.isEmpty)
+        guard case .cancelled = stopped else { Issue.record("Cancelled before the first Set"); return }
+
+        let cancelled = DDCBrightness.sendLevel(67, to: screen, allowed: { sent.isEmpty }, sameRoute: { true }) { value in
+            sent.append(value)
+            return 0
+        }
+        #expect(sent == [67])
+        guard case .sent = cancelled else { Issue.record("The first Set still needs readback"); return }
+
+        sent.removeAll()
+        let detached = DDCBrightness.sendLevel(67, to: screen, allowed: { true }, sameRoute: { false }) { value in
+            sent.append(value)
+            return 0
+        }
+        #expect(sent == [67])
+        guard case .identity = detached else { Issue.record("Route changed during the pair"); return }
+    }
+
+    @Test func pairedSetsStopAndReportEitherTransferError() {
+        let screen = SimulatedBacklights().screens[0]
+        for failAt in 1...2 {
+            var attempts = 0
+            let result = DDCBrightness.sendLevel(67, to: screen, allowed: { true }, sameRoute: { true }) { _ in
+                attempts += 1
+                return attempts == failAt ? -1 : 0
+            }
+            #expect(attempts == failAt)
+            guard case .failed(-1) = result else { Issue.record("Missing I/O error on Set \(failAt)"); continue }
+        }
+    }
+
     @Test func delayedPanelNeedsOneWriteAndASecondRead() {
         let screen = SimulatedBacklights().screens[0]
         let writes = Mutex([Int]())

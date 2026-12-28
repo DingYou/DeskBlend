@@ -12,6 +12,9 @@ let package = Package(
         .executable(name: "DeskBlendSetup", targets: ["DeskBlendSetup"])
     ],
     targets: [
+        .target(name: "AudioBridge", linkerSettings: [
+            .linkedFramework("AudioToolbox"), .linkedFramework("CoreAudio")
+        ]),
         .target(name: "GestureBridge", linkerSettings: [
             .linkedFramework("IOKit"), .linkedFramework("Carbon"),
             .linkedFramework("CoreGraphics")
@@ -21,9 +24,9 @@ let package = Package(
         .executableTarget(name: "DeskBlendSetup", dependencies: ["PersonalSetupKit", "LoginKit"]),
         .executableTarget(name: "DeskBlendService", dependencies: ["LoginKit"]),
         .executableTarget(name: "DeskBlendLogin", dependencies: ["LoginKit"]),
-        .executableTarget(name: "DeskBlend", dependencies: ["GestureBridge", "LoginKit", "PersonalSetupKit"],
+        .executableTarget(name: "DeskBlend", dependencies: ["AudioBridge", "GestureBridge", "LoginKit", "PersonalSetupKit"],
                           linkerSettings: [.linkedFramework("IOKit"), .linkedFramework("CoreGraphics")]),
-        .testTarget(name: "DeskBlendTests", dependencies: ["DeskBlend", "DeskBlendLogin", "LoginKit", "PersonalSetupKit"],
+        .testTarget(name: "DeskBlendTests", dependencies: ["AudioBridge", "DeskBlend", "DeskBlendLogin", "LoginKit", "PersonalSetupKit"],
                     resources: [.copy("Fixtures/PersonalJobs-121-124")])
     ],
     swiftLanguageModes: [.v6]

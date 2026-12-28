@@ -8,6 +8,7 @@ struct AccessGrant: Codable, Equatable, Sendable {
     var shareWake: Bool?
     var remoteWake: WakeLease?
     var edgeWake: Bool?
+    var resumeWake: ResumeWakeMode?
     var edgeLock: Bool?
     var wakeLayout: DisplayLayout?
     var serverPin: String?
@@ -48,6 +49,7 @@ final class AccessCenter {
     private var edgeBlocked: Bool
     private let edgeBlockedKey = "edgeLock.suspended"
     @ObservationIgnored private var lastCheck: TimeInterval = 0
+    @ObservationIgnored private var tickConsole: ConsoleState?
 
     init(links: Connections, defaults: UserDefaults? = nil) {
         self.links = links
@@ -56,7 +58,7 @@ final class AccessCenter {
         edgeBlocked = defaults?.bool(forKey: "edgeLock.suspended") == true
         login = LoginManagement(links: links, defaults: defaults)
         wake = WakeCoordinator(links: links, defaults: defaults)
-        wake.permitted = { [weak self] in self?.state == .desktop && self?.console() == .desktop }
+        wake.permitted = { [weak self] in self?.state == .desktop && self?.currentConsole() == .desktop }
         login.permitted = wake.permitted
         settingsAllowed = { [weak self] in self?.localControl() == true }
         login.settingsAllowed = { [weak self] in self?.settingsAllowed() == true }
@@ -65,7 +67,7 @@ final class AccessCenter {
         LoginDevice().attach(to: receiver)
         receiver.allowed = { [weak self] in
             guard let self, self.login.managing == nil, self.state == .locked, self.lockEnabled, !self.blocked,
-                  self.links.supportsAccess, self.console() == .locked, self.canPost() else { return nil }
+                  self.links.supportsAccess, self.currentConsole() == .locked, self.canPost() else { return nil }
             return .locked
         }
         receiver.send = { [weak links] in links?.publish(.access(.entry($0))) }
@@ -77,7 +79,7 @@ final class AccessCenter {
         control.focused = { [weak self] in
             guard let self else { return false }
             return self.state == .desktop && self.inForeground() && self.localControl() &&
-                   self.console() == .desktop &&
+                   self.currentConsole() == .desktop &&
                    (self.links.supportsAccess || self.loginConnected)
         }
         links.onRetireLogin = { [weak self] hadGrant in self?.forget(hadGrant: hadGrant) }
@@ -86,6 +88,12 @@ final class AccessCenter {
     }
 
     var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    /// Reuse the AppModel console snapshot for all checks made during one
+    /// desktop tick. Event-driven calls outside that tick still read live state.
+    func beginTick(console: ConsoleState) { tickConsole = console }
+    func endTick() { tickConsole = nil }
+    private func currentConsole() -> ConsoleState { tickConsole ?? console() }
     var busy: Bool { receiver.active || control.engaged || login.managing != nil }
     var lockEnabled: Bool { links.trusted?.access?.lock == true && !blocked }
     var edgeLockEnabled: Bool { links.trusted?.access?.edgeLock == true && !edgeBlocked }
@@ -93,7 +101,7 @@ final class AccessCenter {
     @discardableResult
     func setEdgeLock(_ value: Bool) -> Bool {
         if value {
-            guard state == .desktop, console() == .desktop, links.supportsAccess, !busy else { return false }
+            guard state == .desktop, currentConsole() == .desktop, links.supportsAccess, !busy else { return false }
         } else {
             edgeBlocked = true
             defaults?.set(true, forKey: edgeBlockedKey)
@@ -106,7 +114,7 @@ final class AccessCenter {
 
     @discardableResult
     func setLockGrant(_ enabled: Bool) -> Bool {
-        guard state == .desktop, console() == .desktop, links.trusted != nil,
+        guard state == .desktop, currentConsole() == .desktop, links.trusted != nil,
               !enabled || (links.supportsAccess && settingsAllowed() && canPost()) else { return false }
         if !enabled {
             blocked = true
@@ -125,8 +133,9 @@ final class AccessCenter {
         control.reset()
         stopLoginSearch()
         state = value
+        if tickConsole != nil { tickConsole = value }
         if value != .desktop { login.invalidateUpgrade() }
-        wake.reset()
+        wake.reset(keepRoute: true)
         links.desktopAllowed = value == .desktop
         if links.supportsAccess { announce() }
     }
@@ -197,7 +206,7 @@ final class AccessCenter {
         guard state == .desktop, links.online == nil, links.state == .browsing,
               let pin = login.remotePin, let identity = links.controllerIdentity,
               !links.localTest || loopbackPort != nil else { stopLoginSearch(); return }
-        guard channel == nil, now >= searchAfter, console() == .desktop else { return }
+        guard channel == nil, now >= searchAfter, currentConsole() == .desktop else { return }
         let channel = LoginTransport(identity: identity, pin: pin, mode: links.mode, server: false,
                                      localTest: links.localTest)
         self.channel = channel

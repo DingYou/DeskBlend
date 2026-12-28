@@ -64,7 +64,8 @@ private extension BrightnessPort {
                 .failed(.init(issue: issue, before: before, expected: expected, actual: actual, status: status))
             }
             // A transport error doesn't prove the display ignored the command.
-            // Only two consecutive, valid, unchanged readings permit a second Set.
+            // Retry the whole write (one Set or a pair) only after two
+            // consecutive, valid readings still show the original level.
             for sample in 1...2 {
                 if sample == 2 { Thread.sleep(forTimeInterval: 0.10) }
                 switch read() {

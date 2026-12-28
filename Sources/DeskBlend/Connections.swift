@@ -30,6 +30,7 @@ private final class Channel {
     var access = false
     var colorSync = false
     var brightnessSync = false
+    var audio = false
     var meter = Latency()
     var metrics = TimingMetrics()
     var peer: NearbyPeer? {
@@ -77,6 +78,7 @@ final class Connections {
             // Withdraw the offer before closing the ordinary desktop gate.
             if !newValue && supportsColorSync { onColorRoute?(false) }
             if !newValue && supportsBrightnessSync { onBrightnessRoute?(false) }
+            if !newValue && supportsAudio { onAudioRoute?(false) }
         }
         didSet {
             guard oldValue != desktopAllowed else { return }
@@ -86,6 +88,7 @@ final class Connections {
                 onShareRoute?(supportsExchange)
                 if desktopAllowed { onColorRoute?(supportsColorSync) }
                 if desktopAllowed { onBrightnessRoute?(supportsBrightnessSync) }
+                if desktopAllowed { onAudioRoute?(supportsAudio) }
             }
         }
     }
@@ -103,6 +106,8 @@ final class Connections {
     @ObservationIgnored var onShareSignal: ((ShareSignal) -> Void)?
     @ObservationIgnored var onColorRoute: ((Bool) -> Void)?
     @ObservationIgnored var onColorSignal: ((ColorSignal) -> Void)?
+    @ObservationIgnored var onAudioRoute: ((Bool) -> Void)?
+    @ObservationIgnored var onAudioSignal: ((AudioSignal) -> Void)?
     @ObservationIgnored var onBrightnessRoute: ((Bool) -> Void)?
     @ObservationIgnored var onBrightnessSignal: ((BrightnessSignal) -> Void)?
     @ObservationIgnored var onSite: (([Monitor], Bool) -> Void)?
@@ -218,7 +223,7 @@ final class Connections {
             let link = Channel(id: id, pin: pin, route: route, now: now)
             links[id] = link
             send(.hello(version: 1, name: name, kind: route.kind, known: trusted?.pin == pin, token: id,
-                        exchange: 1, access: 1, colorSync: 1, brightnessSync: 2), link)
+                        exchange: 1, access: 1, colorSync: 1, brightnessSync: 2, audio: 1), link)
             ping(link, now: now)
             scheduleMaintenance()
         case .closed(let id, let detail):
@@ -239,7 +244,7 @@ final class Connections {
 
     private func receive(_ packet: Packet, from link: Channel, receipt: PacketReceipt) throws {
         if case .hello(let version, let device, let kind, let known, let token, let exchange, let access,
-                       let color, let brightness) = packet {
+                       let color, let brightness, let audio) = packet {
             guard link.name == nil, version == 1, device.utf8.count <= 512,
                   let rank = PathRank(link.route.kind, kind, link.id, token) else {
                 throw WireError.protocolViolation
@@ -249,6 +254,7 @@ final class Connections {
             link.access = access == 1
             link.colorSync = color == 1
             link.brightnessSync = brightness == 2
+            link.audio = audio == 1
             link.name = Self.displayName(device)
             link.peerTrustsUs = known
             refresh()
@@ -328,6 +334,8 @@ final class Connections {
             if desktopAllowed, authorized(link), link.exchange { onShareSignal?(signal) }
         case .colorSync(let signal):
             if desktopAllowed, authorized(link), link.colorSync { onColorSignal?(signal) }
+        case .audio(let signal):
+            if desktopAllowed, authorized(link), link.audio { onAudioSignal?(signal) }
         case .brightnessSync(let signal):
             if desktopAllowed, authorized(link), link.brightnessSync { onBrightnessSignal?(signal) }
         case .input(let command):
@@ -393,6 +401,16 @@ final class Connections {
         return link.brightnessSync && authorized(link)
     }
 
+    var supportsAudio: Bool {
+        guard desktopAllowed, let activeID, let link = links[activeID] else { return false }
+        return link.audio && authorized(link)
+    }
+
+    func audioPath() -> SharePath? {
+        guard supportsAudio, let activeID else { return nil }
+        return transport?.exchangePath(for: activeID)
+    }
+
     var supportsExchange: Bool {
         guard desktopAllowed, online != nil, let activeID, let link = links[activeID] else { return false }
         return link.exchange && authorized(link)
@@ -415,6 +433,7 @@ final class Connections {
         case .share where link.exchange && desktopAllowed: send(packet, link)
         case .colorSync where link.colorSync && desktopAllowed: send(packet, link)
         case .brightnessSync where link.brightnessSync && desktopAllowed: send(packet, link)
+        case .audio where link.audio && desktopAllowed: send(packet, link)
         case .access where link.access: send(packet, link)
         default: break
         }
@@ -573,6 +592,7 @@ final class Connections {
         if previous != nil {
             onColorRoute?(false)
             onBrightnessRoute?(false)
+            onAudioRoute?(false)
             onAccessRoute?(false)
             onShareRoute?(false)
             onConnectionChanged?(false)
@@ -591,6 +611,7 @@ final class Connections {
             onShareRoute?(channel.exchange && desktopAllowed)
             onColorRoute?(channel.colorSync && desktopAllowed)
             onBrightnessRoute?(channel.brightnessSync && desktopAllowed)
+            onAudioRoute?(channel.audio && desktopAllowed)
             onAccessRoute?(channel.access)
         }
     }

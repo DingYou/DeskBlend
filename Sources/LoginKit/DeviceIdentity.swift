@@ -78,8 +78,9 @@ package struct DeviceIdentity: @unchecked Sendable {
         return pin(for: cert)
     }
 
-    package func parameters(queue: DispatchQueue, pairedPin: String? = nil, login: Bool = false) throws -> NWParameters {
-        guard !login || pairedPin != nil else { throw IdentityError.invalid }
+    package func parameters(queue: DispatchQueue, pairedPin: String? = nil, login: Bool = false,
+                            audio: Bool = false) throws -> NWParameters {
+        guard !(login && audio), !(login || audio) || pairedPin != nil else { throw IdentityError.invalid }
         let tls = NWProtocolTLS.Options()
         let options = tls.securityProtocolOptions
         guard let native = sec_identity_create(identity) else { throw IdentityError.tls }
@@ -88,7 +89,8 @@ package struct DeviceIdentity: @unchecked Sendable {
         sec_protocol_options_set_peer_authentication_required(options, true)
         sec_protocol_options_set_tls_resumption_enabled(options, false)
         sec_protocol_options_set_tls_tickets_enabled(options, false)
-        let protocolName = login ? "deskblend-login/1" : (pairedPin == nil ? "deskblend/1" : "deskblend-share/1")
+        let protocolName = audio ? "deskblend-audio/1" :
+            (login ? "deskblend-login/1" : (pairedPin == nil ? "deskblend/1" : "deskblend-share/1"))
         sec_protocol_options_add_tls_application_protocol(options, protocolName)
         // Pairing accepts a previously unknown key only into the quarantined
         // handshake state. Never issue a control capability in this callback.
@@ -109,7 +111,7 @@ package struct DeviceIdentity: @unchecked Sendable {
         tcp.connectionTimeout = 5
         let parameters = NWParameters(tls: tls, tcp: tcp)
         parameters.includePeerToPeer = false
-        parameters.serviceClass = pairedPin == nil || login ? .interactiveVideo : .background
+        parameters.serviceClass = audio ? .interactiveVoice : (pairedPin == nil || login ? .interactiveVideo : .background)
         return parameters
     }
 }

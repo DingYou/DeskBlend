@@ -10,6 +10,7 @@ import Testing
         #expect(event.location == point)
         let converted = try #require(InputFrame.capture(event))
         #expect(converted.valid)
+        #expect(InputFrame.capture(event, type: event.type) == converted)
         return converted
     }
 
@@ -22,6 +23,14 @@ import Testing
             InputFrame(.media(code: 16, down: true, repeated: false), flags: 0x00000a00),
             InputFrame(.media(code: 7, down: false, repeated: false), flags: 0x00000b00)
         ] { #expect(try roundTrip(input) == input) }
+    }
+
+    @Test func plainMotionKeepsPressureAndDeltasWithoutAButton() throws {
+        let move = InputFrame(.move(delta: .init(x: -4, y: 9), drag: nil, pressure: 153.0/255.0), flags: 0x20000)
+        let event = try #require(EventDelivery.build(move, at: .zero, marker: 0))
+        event.setInteger(3, 7)
+        #expect(InputFrame.capture(event) == move)
+        #expect(InputFrame.capture(event, type: .mouseMoved) == move)
     }
 
     @Test func mouseSideButtonsClicksAndDrag() throws {

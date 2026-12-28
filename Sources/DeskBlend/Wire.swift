@@ -2,7 +2,9 @@ import Foundation
 
 enum Packet: Codable, Equatable, Sendable {
     case hello(version: Int, name: String, kind: LinkKind, known: Bool, token: UUID,
-               exchange: Int? = nil, access: Int? = nil, colorSync: Int? = nil, brightnessSync: Int? = nil)
+               exchange: Int? = nil, access: Int? = nil, colorSync: Int? = nil, brightnessSync: Int? = nil,
+               audio: Int? = nil)
+    case audio(AudioSignal)
     case brightnessSync(BrightnessSignal)
     case colorSync(ColorSignal)
     case access(AccessSignal)
@@ -28,9 +30,13 @@ enum WireError: Error {
 struct WireCodec {
     static let limit = 32_768
     private var buffer = Data()
+    private let decoder = JSONDecoder()
     var bufferedBytes: Int { buffer.count }
     static func encode(_ packet: Packet) throws -> Data {
-        let bytes = try JSONEncoder().encode(packet)
+        try encode(packet, using: JSONEncoder())
+    }
+    static func encode(_ packet: Packet, using encoder: JSONEncoder) throws -> Data {
+        let bytes = try encoder.encode(packet)
         guard bytes.count <= limit else { throw WireError.invalidSize }
         var count = UInt32(bytes.count).bigEndian
         return withUnsafeBytes(of: &count) { Data($0) } + bytes
@@ -43,7 +49,7 @@ struct WireCodec {
             guard (1...Self.limit).contains(length) else { throw WireError.invalidSize }
             guard buffer.count >= length + 4 else { break }
             let payload = buffer.dropFirst(4).prefix(length)
-            result.append(try JSONDecoder().decode(Packet.self, from: payload))
+            result.append(try decoder.decode(Packet.self, from: payload))
             buffer.removeFirst(4 + length)
         }
         guard buffer.count <= Self.limit + 4 else { throw WireError.invalidSize }
