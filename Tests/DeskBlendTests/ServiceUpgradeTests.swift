@@ -1,5 +1,5 @@
 import Foundation
-import LoginKit
+@testable import LoginKit
 @testable import PersonalSetupKit
 import Testing
 @testable import DeskBlend
@@ -47,6 +47,8 @@ import Testing
         #expect(!channel.contains("解锁") && channel.contains("安装工具"))
         #expect(try diagnostic(.retire, .denied).contains("管理员"))
         #expect(try diagnostic(.retire, .unavailable).contains("原登录服务"))
+        #expect(try diagnostic(.retire, .failure(.keychain(-25308))).contains("原登录服务访问系统钥匙串"))
+        #expect(try diagnostic(.readBack, .failure(.keychain(-25308))).contains("新登录服务读取系统钥匙串"))
     }
 
     @Test func aNewControllerCannotUseTheUnchangedReceipt() throws {
@@ -177,10 +179,13 @@ import Testing
         #expect(await good.handle(.retire) { broker.handle($0, from: owner) } == .cleared)
         #expect(store.value != nil && good.previous?.peer == pin)
         #expect(await good.handle(.retire) { broker.handle($0, from: owner) } == .cancelled)
+        #expect(await good.handle(.readBack) { broker.handle($0, from: owner) } == .cleared)
+        #expect(await good.handle(.readBack) { _ in .status(nil) } == .cancelled)
         #expect(broker.handle(.revoke, from: owner) == .status(nil))
         let empty = session()
         #expect(await empty.handle(.prepare, using: nil) == .ready)
         #expect(await empty.handle(.retire) { broker.handle($0, from: owner) } == .cleared)
+        #expect(await empty.handle(.readBack) { broker.handle($0, from: owner) } == .cleared)
         #expect(empty.previous == nil)
     }
 
@@ -206,6 +211,10 @@ import Testing
                 #expect(f.paths.loadPins() == old.pins && f.jobs.active)
                 return outcome == .disconnected ? .cancelled : .ready
             }
+            if step == .readBack {
+                try #require(f.paths.loadPins() == next.pins && f.jobs.active)
+                return store.value == initial ? .cleared : .failed
+            }
             try #require(f.paths.loadPins() == plan.transitionPins && f.jobs.active)
             #expect(f.paths.matchesComponents(old.pins) && f.paths.matchesJobs())
             if outcome == .denied { return .denied }
@@ -224,7 +233,12 @@ import Testing
             #expect(f.paths.loadPins() == old.pins && f.paths.matchesComponents(old.pins))
             #expect(store.value == initial)
         }
-        #expect(steps == (outcome == .disconnected ? [.prepare] : [.prepare, .retire]))
+        let expected: [UpgradeStep] = switch outcome {
+        case .disconnected: [.prepare]
+        case .denied, .startFails: [.prepare, .retire]
+        default: [.prepare, .retire, .readBack]
+        }
+        #expect(steps == expected)
         #expect(f.jobs.active && f.paths.matchesJobs())
     }
 
@@ -255,6 +269,31 @@ import Testing
         #expect(try installer.apply(.uninstall, payload: current, confirmed: plan) == .removed)
         #expect(steps == [.prepare, .retire])
         #expect(try f.installer.inspect() == nil && !f.jobs.active)
+    }
+
+    @Test func aRegisteredReplacementThatCannotReadTheGrantMustRollBack() throws {
+        let f = try SetupFixture()
+        let old = try f.payload(32).0, next = try f.payload(34).0
+        _ = try f.installer.apply(old)
+        let plan = try PersonalInventory(paths: f.paths).plan(for: next.identity)
+        try #require(old.pins.daemon != next.pins.daemon)
+        var contactedReplacement = false
+        let migration = UpgradeTransaction(exchange: { step in
+            if step == .prepare { return .ready }
+            if f.paths.loadPins() == plan.transitionPins { return .cleared }
+            // launchd has accepted the replacement, but the grant still
+            // belongs to the original ad hoc daemon's code signature.
+            try #require(f.jobs.active && f.paths.loadPins() == next.pins)
+            contactedReplacement = true
+            return .unavailable
+        }, verify: {})
+        let installer = PersonalInstaller(paths: f.paths, system: f.jobs, upgrade: migration)
+        #expect(throws: UpgradeFailure(.newService, restored: true)) {
+            try installer.apply(.upgrade, payload: next, confirmed: plan)
+        }
+        #expect(contactedReplacement)
+        #expect(f.jobs.active && f.paths.loadPins() == old.pins && f.paths.matchesComponents(old.pins))
+        #expect(f.paths.matchesJobs() && f.jobs.retired == 1)
     }
 
     @Test(.serialized, arguments: PersonalAction.allCases)
@@ -326,7 +365,12 @@ import Testing
             jobs.active = true
             defer { #expect(jobs.active && jobs.retired == 0) }
             let migration = UpgradeTransaction(exchange: { step in
-                #expect(paths.loadPins() == (step == .prepare ? plan.installed?.pins : plan.transitionPins))
+                let expected = switch step {
+                case .prepare: plan.installed?.pins
+                case .retire: plan.transitionPins
+                case .readBack: payload.pins
+                }
+                #expect(paths.loadPins() == expected)
                 try socket.send(step.rawValue)
                 let reply = try #require(UpgradeResponse(rawValue: try socket.readByte()))
                 #expect(try socket.peer().pid == getpid())
@@ -340,12 +384,9 @@ import Testing
         }
         let app = Task.detached {
             let socket = try #require(try listener.acceptClient())
-            for step in [UpgradeStep.prepare, .retire] {
-                try #require(try socket.readByte() == step.rawValue)
-                let reply = await respond(step)
-                try socket.sendReply(reply)
-                if reply != .ready { return }
-            }
+            try await socket.respondToSteps(upgrading: true, verify: {
+                try #require(try socket.peer().pid == getpid())
+            }, respond: respond)
         }
         let result = await installer.result
         try await app.value
@@ -365,7 +406,7 @@ import Testing
             let transfer = try #require(login?.upgrade)
             let operation = login?.operation
             return try await install(next, paths: paths, plan: confirmed) { step in
-                await transfer.handle(step, using: step == .retire ? operation : nil)
+                await transfer.handle(step, using: step == .prepare ? nil : operation)
             }
         }
     }
@@ -424,6 +465,7 @@ import Testing
 
     enum GrantCase: CaseIterable {
         case empty, missing, unknown, wrongID, wrongPeer, wrongMode, changed, disconnected, owner, unavailable
+        case replacementLostGrant, replacementUnavailable, differentServer, replacementKeychain, originalKeychain
     }
 
     @Test(.serialized, arguments: GrantCase.allCases)
@@ -459,12 +501,22 @@ import Testing
         var reads = 0
         login.operation = { [weak login] request in
             guard case .status = request else { Issue.record("Unexpected login mutation"); return .denied }
-            if f.paths.loadPins() == next.pins { return broker.handle(request, from: admin) }
+            if f.paths.loadPins() == next.pins {
+                if scenario == .replacementLostGrant { return .status(nil) }
+                if scenario == .replacementUnavailable { return .unavailable }
+                if scenario == .replacementKeychain { return .keychain(-25308) }
+                if scenario == .differentServer, let grant = original?.profile {
+                    return .status(LoginProfile(id: grant.id, owner: grant.owner, peer: grant.peer,
+                                                server: String(repeating: "0", count: 64), mode: grant.mode))
+                }
+                return broker.handle(request, from: admin)
+            }
             #expect(f.paths.loadPins() == plan.transitionPins)
             reads += 1
             switch scenario {
             case .owner: return .denied
             case .unavailable: return .unavailable
+            case .originalKeychain: return .keychain(-25308)
             case .changed where reads == 2: return .status(nil)
             case .disconnected: login?.invalidateUpgrade()
             default: break
@@ -481,6 +533,9 @@ import Testing
             let stage: UpgradeFailure.Stage = switch scenario {
             case .owner: .owner
             case .unavailable: .oldService
+            case .replacementUnavailable: .newService
+            case .originalKeychain: .oldKeychain
+            case .replacementKeychain: .newKeychain
             case .disconnected: .session
             default: .grant
             }

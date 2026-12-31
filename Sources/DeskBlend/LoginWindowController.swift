@@ -11,7 +11,7 @@ final class LoginPad: NSView {
     var lostFocus: (() -> Void)?
     var pointer: LockPointer?
     var ready = false
-    var clicked: (() -> Void)?
+    var becameReady: (() -> Void)?
     private var unsent = false
     private var lastMove: TimeInterval = 0
 
@@ -38,10 +38,9 @@ final class LoginPad: NSView {
         }
         guard let action = Self.action(code: event.keyCode, flags: event.modifierFlags,
                                        repeatKey: event.isARepeat) else { return }
-        if let pointer {
-            if ready { pointer.key(action, control: access.control, now: access.now) }
-            return
-        }
+        // The peer can acknowledge the session between two panel refreshes.
+        // Position the pointer before the first key without queuing pending input.
+        if pointer != nil && !ready { refreshPointer() }
         access.control.perform(action, now: access.now)
     }
     override func keyUp(with event: NSEvent) {}
@@ -56,6 +55,7 @@ final class LoginPad: NSView {
     private func forward(_ event: NSEvent, click: Bool) {
         guard let access, access.control.active, bounds.width > 0, bounds.height > 0 else { return }
         if let pointer {
+            if !ready { refreshPointer() }
             guard ready else { return }
             let now = access.now
             let send = click || now - lastMove >= 1 / 60.0
@@ -63,7 +63,6 @@ final class LoginPad: NSView {
             if send { lastMove = now }
             let delta = click ? CGPoint.zero : CGPoint(x: event.deltaX, y: event.deltaY)
             pointer.move(delta, click: click, control: access.control, now: now, post: send)
-            if click && pointer.clicked { clicked?() }
             return
         }
         let point = convert(event.locationInWindow, from: nil)
@@ -78,7 +77,9 @@ final class LoginPad: NSView {
         let now = access.now
         guard !ready || (unsent && now - lastMove >= 1 / 60.0) else { return }
         pointer.move(.zero, click: false, control: access.control, now: now)
+        guard access.control.active else { return }
         lastMove = now
+        if !ready { becameReady?() }
         ready = true
         unsent = false
     }
@@ -89,6 +90,7 @@ private final class EdgePanel: NSPanel {
 }
 
 @MainActor @Observable final class EdgePrompt {
+    static let readyMessage = "可直接输入，请确认对端焦点"
     var message = "正在等待对端确认…"
     var stopped = false
 }
@@ -107,7 +109,7 @@ struct LockEdgeBanner: View {
                 Text(prompt.message).font(.callout).lineLimit(1)
             }
             Spacer(minLength: 4)
-            if !prompt.stopped { Text("Esc 返回").font(.caption).foregroundStyle(.secondary) }
+            if !prompt.stopped { Text("滑回或按 Esc").font(.caption).foregroundStyle(.secondary) }
         }
         .padding(.horizontal, 16).frame(width: 380, height: 68)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
@@ -116,7 +118,15 @@ struct LockEdgeBanner: View {
 }
 
 @MainActor
-final class LoginWindowController: NSObject, NSWindowDelegate {
+protocol LoginWindowPresenting: AnyObject {
+    var isPresented: Bool { get }
+    func showEdge(peer: TrustedPeer, pointer: LockPointer)
+    func stopEdge()
+    func show(peer: TrustedPeer)
+}
+
+@MainActor
+final class LoginWindowController: NSObject, NSWindowDelegate, LoginWindowPresenting {
     private let access: AccessCenter
     private let windows: WindowPresence
     private weak var pad: LoginPad?
@@ -136,7 +146,7 @@ final class LoginWindowController: NSObject, NSWindowDelegate {
         super.init()
         access.inForeground = { [weak self] in
             guard let self, let window = self.window, let pad = self.pad else { return false }
-            return self.secure && (pad.pointer == nil || (self.cursor.held && self.access.edgeLockEnabled)) &&
+            return self.secure && (pad.pointer == nil || (self.cursor.held && self.access.edgeOffer != nil)) &&
                    NSApp.isActive && window.isKeyWindow && window.isVisible &&
                    window.firstResponder === pad && self.access.links.trusted?.pin == self.target
         }
@@ -144,7 +154,7 @@ final class LoginWindowController: NSObject, NSWindowDelegate {
     }
 
     func showEdge(peer: TrustedPeer, pointer: LockPointer) {
-        guard window == nil, let offer = access.control.offer, offer.surface == .locked,
+        guard window == nil, let offer = access.edgeOffer,
               let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }),
               let location = CGEvent(source: nil)?.location else { return }
         access.control.clearStopReason()
@@ -157,7 +167,7 @@ final class LoginWindowController: NSObject, NSWindowDelegate {
         pad.access = access
         pad.pointer = pointer
         pad.lostFocus = { [weak self] in self?.stop() }
-        pad.clicked = { state.message = "正在向对端输入，请确认焦点" }
+        pad.becameReady = { state.message = EdgePrompt.readyMessage }
         self.pad = pad
         let rect = CGRect(x: screen.visibleFrame.midX - 190, y: screen.visibleFrame.maxY - 94, width: 380, height: 68)
         let panel = EdgePanel(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -180,7 +190,7 @@ final class LoginWindowController: NSObject, NSWindowDelegate {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(30))
                 guard let self, let panel, self.window === panel, !Task.isCancelled else { return }
-                guard self.access.control.offer == offer, self.access.edgeLockEnabled,
+                guard self.access.edgeOffer == offer,
                       self.access.console() == .desktop, self.access.localControl(),
                       self.access.links.online?.pin == peer.pin else { self.stop(); return }
                 if !self.secure {
@@ -197,7 +207,6 @@ final class LoginWindowController: NSObject, NSWindowDelegate {
                       Permissions.current().missing.isEmpty else {
                     self.stop(); return
                 }
-                if self.access.control.active && !pad.ready { state.message = "请点击对端密码框，再输入" }
                 pad.refreshPointer()
             }
         }
@@ -213,11 +222,16 @@ final class LoginWindowController: NSObject, NSWindowDelegate {
         prompt = nil
         edgeTask?.cancel()
         edgeTask = nil
+        let destination = pad?.pointer?.returnTarget
+        // The stopped banner outlives the session. Its delayed close must
+        // not cancel or send input to a newly opened session.
+        pad?.lostFocus = nil
+        pad?.access = nil
         pad?.ready = false
-        cursor.release(to: origin)
+        cursor.release(to: destination ?? origin)
         origin = nil
         state.stopped = true
-        state.message = LoginControllerView.reason(access.control.stopReason)
+        state.message = destination == nil ? LoginControllerView.reason(access.control.stopReason) : "已回到本机"
         panel.ignoresMouseEvents = true
         panel.delegate = nil
         window = nil

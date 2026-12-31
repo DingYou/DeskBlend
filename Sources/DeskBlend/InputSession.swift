@@ -2,11 +2,31 @@ import Foundation
 import IOKit.hidsystem
 import Observation
 
-enum PointerCapture { case waiting, held, failed }
+enum PointerCapture { case waiting, held, failed, permissionDenied, secureInput, lostFocus }
+enum PointerFocus { case current, previous, other }
+
+/// Ignore incidental motion on the receiving Mac. Opposite deltas cancel,
+/// while a single deliberate move must win even after jitter.
+private struct ReceiverMotion {
+    private var samples: [(time: TimeInterval, delta: CGPoint)] = []
+    private var displacement = CGPoint.zero
+
+    mutating func takesControl(_ delta: CGPoint, at time: TimeInterval) -> Bool {
+        if delta.distanceSquared(to: .zero) >= 16 { return true }
+        if let last = samples.last, time < last.time { self = Self() }
+        while let first = samples.first, first.time + 0.05 < time || samples.count >= 512 {
+            displacement = displacement - samples.removeFirst().delta
+        }
+        samples.append((time, delta))
+        displacement = displacement + delta
+        return displacement.distanceSquared(to: .zero) >= 16
+    }
+}
 
 @MainActor
 protocol InputDevice: AnyObject {
     func park() -> PointerCapture
+    var pointerFocus: PointerFocus { get }
     func maintainAnchor() -> Bool
     var keyboard: any KeyboardDevice { get }
     /// When restoring a previous app asynchronously, report when it is frontmost.
@@ -14,20 +34,6 @@ protocol InputDevice: AnyObject {
     func post(_ frame: InputFrame, at position: CGPoint) -> Bool
     func actual(_ predicted: CGPoint) -> CGPoint
     func haptic()
-}
-
-@MainActor
-protocol FileDragging: AnyObject {
-    var enabled: Bool { get }
-    func pressed()
-    func releasedButton()
-    func approach(_ point: CGPoint, layout: DisplayLayout)
-    func prepare() -> FileOffer?
-    func releaseSource(at: CGPoint) -> Bool
-    func begin(_ offer: FileOffer, at point: CGPoint) -> Bool
-    func update(at point: CGPoint, ended: Bool) -> Bool
-    func cancel()
-    func discard(_ id: UUID)
 }
 
 enum InputRole: String {
@@ -42,18 +48,18 @@ enum InputCommand: Codable, Equatable, Sendable {
     case keyboardReady(UUID, readyDuration: TimeInterval, lockShortcut: Int? = nil)
     case keyboard(UUID, UInt64, KeyboardState)
     case lockScreen(UUID, UInt64)
-    case request(UUID, CGPoint, files: FileOffer? = nil)
+    case request(UUID, CGPoint)
     case accepted(UUID)
     case start(UUID)
     case event(UUID, UInt64, InputFrame)
     case pulse(UUID)
     case feedback(UUID)
-    case stop(UUID, CGPoint?, files: FileOffer? = nil)
+    case stop(UUID, CGPoint?, reason: String? = nil)
 
     var id: UUID {
         switch self {
         case .keyboardReady(let id, _, _), .keyboard(let id, _, _), .lockScreen(let id, _): id
-        case .request(let id, _, _), .accepted(let id), .start(let id), .pulse(let id),
+        case .request(let id, _), .accepted(let id), .start(let id), .pulse(let id),
              .feedback(let id), .stop(let id, _, _), .event(let id, _, _): id
         }
     }
@@ -73,6 +79,7 @@ struct ControlTrace: Equatable {
         case lost = "失焦"
         case held = "固定成功"
         case started = "开始到达"
+        case receiving = "受控就绪"
         case pulseSent = "心跳发出"
         case pulseArrived = "心跳到达"
         case pulseHandled = "心跳处理"
@@ -116,7 +123,8 @@ final class InputSession {
     func setLocalCapture(_ allowed: Bool, now: TimeInterval) {
         guard allowed != localCapture else { return }
         localCapture = allowed
-        if role == .driving || role == .requesting { stop(now: now) }
+        receiverMotion = ReceiverMotion()
+        if role == .driving || role == .requesting { stop(now: now, reason: .secure) }
         localKeys = InputLedger()
         localBrightnessKeys.removeAll()
         router.pause(now: now)
@@ -130,22 +138,22 @@ final class InputSession {
     @ObservationIgnored var send: (InputCommand) -> Void = { _ in }
     @ObservationIgnored var onProblem: (String) -> Void = { _ in }
     @ObservationIgnored var onDelivered: (InputFrame) -> Void = { _ in }
-    @ObservationIgnored var onPosted: () -> Void = {}
+    @ObservationIgnored var onPosted: () -> TimeInterval? = { nil }
+    @ObservationIgnored private var posting = TimingMetrics.Distribution()
     @ObservationIgnored private(set) var capturedAt: TimeInterval?
-    @ObservationIgnored weak var dragging: (any FileDragging)?
-    @ObservationIgnored private var outgoing: FileOffer?
-    @ObservationIgnored private var incoming: FileOffer?
-    @ObservationIgnored private var primaryHeld = false
     @ObservationIgnored private var router = EdgeRouter()
     private var layout: DisplayLayout? { router.layout }
     @ObservationIgnored private var localKeys = InputLedger()
     @ObservationIgnored var keepsBrightnessKeys: () -> Bool = { false }
     @ObservationIgnored private var localBrightnessKeys = Set<UInt16>()
     @ObservationIgnored private var injected = InputLedger()
+    @ObservationIgnored private var receiverMotion = ReceiverMotion()
     @ObservationIgnored private var activeID: UUID?
     // Never use a peer-supplied request ID to bind local administrator consent.
     private(set) var receptionID: UUID?
     @ObservationIgnored var allowsTakeover: () -> Bool = { true }
+    // Neither endpoint may start a new handoff against a superseded layout.
+    @ObservationIgnored var displayChangePending = false
     @ObservationIgnored private var retired: [UUID] = []
     @ObservationIgnored private var lastLive: TimeInterval = 0
     @ObservationIgnored private var lastPulse: TimeInterval = 0
@@ -153,9 +161,13 @@ final class InputSession {
     @ObservationIgnored private var counter: UInt64 = 0
     @ObservationIgnored private var forcePressed = false
     @ObservationIgnored private var awaitingPointer = false
+    @ObservationIgnored private var preparingStart = false
+    @ObservationIgnored private var plainEdgeRequest = false
+    @ObservationIgnored private var drivingSince: TimeInterval?
     @ObservationIgnored private var trace = ControlTrace(origin: 0)
-    @ObservationIgnored private var expiredSession: (id: UUID, time: TimeInterval)?
+    @ObservationIgnored private var expiredSession: (id: UUID, time: TimeInterval, record: UUID)?
     private(set) var lastTimeout: ControlTrace?
+    private(set) var history: [ControlRecord] = []
     private let device: any InputDevice
     let keyboard: KeyboardSync
 
@@ -164,10 +176,11 @@ final class InputSession {
         keyboard = KeyboardSync(device: device.keyboard)
         keyboard.send = { [weak self] in self?.send($0) }
     }
-    func configure(layout: DisplayLayout?, enabled: Bool, now: TimeInterval, readyDuration: TimeInterval = 0) {
+    func configure(layout: DisplayLayout?, enabled: Bool, now: TimeInterval, readyDuration: TimeInterval = 0,
+                   reason: ControlEnd = .layout) {
         let ready = enabled && layout?.valid == true
         guard ready != self.enabled || layout != self.layout else { return }
-        stop(now: now)
+        stop(now: now, reason: reason)
         router = EdgeRouter(layout: layout)
         let changed = self.enabled != ready
         self.enabled = ready
@@ -180,24 +193,25 @@ final class InputSession {
         request(layout.remote.mainCenter, now: now)
     }
 
-    var canSendCapsPress: Bool { enabled && role == .driving && outgoing == nil }
+    var canSendCapsPress: Bool { enabled && role == .driving }
 
     func sendCapsPress(_ action: CapsLockPress.Result = .tap, now: TimeInterval) {
         expireIfNeeded(now)
-        guard canSendCapsPress else { return }
+        guard canSendCapsPress, holdPointer(now: now) else { return }
+        plainEdgeRequest = false
         keyboard.press(action, now: now)
     }
-    private func request(_ point: CGPoint, now: TimeInterval, files: FileOffer? = nil) {
-        guard enabled, localCapture, allowsTakeover(), role == .local, incoming == nil, layout?.remote.contains(point) == true,
-              files == nil ? localKeys.neutral : localKeys.primaryOnly else { return }
-        outgoing = files
+    private func request(_ point: CGPoint, now: TimeInterval, fromEdge: Bool = false) {
+        guard enabled, !displayChangePending, localCapture, allowsTakeover(), role == .local, localKeys.neutral,
+              layout?.remote.contains(point) == true else { return }
+        plainEdgeRequest = fromEdge
         let id = UUID()
         activeID = id
         role = .requesting
         trace = ControlTrace(origin: now)
         trace.mark(.request, at: now)
         lastLive = now
-        send(.request(id, point, files: files))
+        send(.request(id, point))
     }
 
     /// Return true to suppress the physical event on this Mac.
@@ -214,33 +228,24 @@ final class InputSession {
             }
             if localBrightnessKeys.contains(code) { return false }
         }
-        guard enabled, let layout, frame.valid else { return false }
+        guard enabled, frame.valid else { return false }
         expireIfNeeded(now)
         if lockAllMacs && frame.isLockPress(repeated: false) {
             // Release any forwarded modifiers, then let macOS handle the physical shortcut locally.
-            if role != .local || incoming != nil { stop(now: now) }
+            if role != .local { stop(now: now, reason: .locked) }
             if !keyboard.requestLock() { onProblem("对端暂不支持联动锁屏或输入共享未就绪，本次仅锁本机。") }
             return false
         }
-        if incoming != nil, role == .local {
-            if case .move = frame.action { position = point }
-            if case .button = frame.action { position = point }
-            handleFile(frame, now: now)
-            return true
-        }
         if role == .driving, let activeID {
+            switch frame.action {
+            case .move(_, nil, _): break
+            default: plainEdgeRequest = false
+            }
+            // The event tap can run before applicationDidResignActive. No
+            // physical input may slip through once the pointer is unbound.
+            guard holdPointer(now: now) else { return true }
             let current = keyboard.state ?? KeyboardState(ascii: true, capsLock: false)
             guard var frame = current.forwarding(frame) else { return true }
-            if case .move = frame.action, !holdPointer(now: now) { return true }
-            if case .button(0, let down, _, _) = frame.action { primaryHeld = down }
-            if outgoing != nil {
-                switch frame.action {
-                case .button(0, false, _, _): outgoing = nil
-                case .move: break
-                case .key(53, .down, _, _): stop(now: now); return true
-                default: return true
-                }
-            }
             if case .wheel(var wheel) = frame.action, reverseVerticalScroll || reverseHorizontalScroll {
                 wheel.reverseMouseScroll(vertical: reverseVerticalScroll, horizontal: reverseHorizontalScroll)
                 frame = InputFrame(.wheel(wheel), flags: frame.flags)
@@ -252,42 +257,30 @@ final class InputSession {
             return true
         }
         if role == .requesting {
-            if outgoing != nil {
-                if case .move = frame.action {
-                    // Finder still owns the drag while the request is in
-                    // flight. A retreat from the seam withdraws that request.
-                    if point.distanceSquared(to: position) > 16 * 16 { stop(now: now) }
-                    return false
-                }
-                if case .gesture(let g) = frame.action, g.kind == .contacts { return false }
-                stop(now: now)
-            } else if case .move(_, nil, _) = frame.action { return false }
-            else if frame.isIntentional { stop(now: now) }
+            if case .move(_, nil, _) = frame.action { return false }
+            if frame.isIntentional { stop(now: now, reason: .localInput) }
+        } else if role == .receiving, case .move(let delta, nil, _) = frame.action, delta != .zero {
+            guard receiverMotion.takesControl(delta, at: captured ?? now) else { return true }
+            stop(now: now, reason: .localInput)
         } else if (role == .receiving || role == .reserved) && frame.isIntentional {
-            stop(now: now)
+            stop(now: now, reason: .localInput)
         }
         guard role == .local else { return false }
         switch frame.action {
         case .key, .media, .button: keyboard.resumeInput(now: now)
         default: break
         }
-        observePress(frame)
         localKeys.apply(frame, now: now)
-        if localKeys.primaryOnly, case .move(let delta, 0, _) = frame.action,
-           let (offer, edge) = fileCrossing(point, delta, layout, now) {
-            position = point
-            request(edge.target, now: now, files: offer)
-            return false
-        }
         if case .move(let delta, nil, _) = frame.action, localKeys.neutral,
            frame.flags & 0x9e0000 == 0,
-           let crossing = router.push(at: point, by: delta, resistance: resistance, now: now) {
-            request(crossing.target, now: now)
+           let crossing = router.push(at: point, by: delta, resistance: resistance, now: now, captured: captured) {
+            request(crossing.target, now: now, fromEdge: true)
         }
         return false
     }
 
-    func receive(_ command: InputCommand, now: TimeInterval, arrived: TimeInterval? = nil) {
+    func receive(_ command: InputCommand, now: TimeInterval, arrived: TimeInterval? = nil,
+                 originalMoves: [InputCommand] = []) {
         let arrival = min(now, arrived ?? now)
         let receipt: ControlTrace.Mark? = switch command {
         case .accepted: .accepted
@@ -302,6 +295,10 @@ final class InputSession {
                 // The watchdog may win the race with an already buffered batch.
                 // Complete the diagnostic without advancing an expired session.
                 lastTimeout?.receipt(receipt, at: arrival, handled: now)
+                if let lastTimeout, let index = history.firstIndex(where: { $0.id == expiredSession.record }),
+                   history[index].queueMS < lastTimeout.queueMS {
+                    history[index].queueMS = lastTimeout.queueMS
+                }
                 return
             }
         }
@@ -316,22 +313,20 @@ final class InputSession {
         }
         if case .lockScreen(let id, let sequence) = command {
             guard enabled, now - arrival <= 0.85, keyboard.acceptLock(id, sequence: sequence) else { return }
-            if role != .local || incoming != nil { stop(now: now) }
+            if role != .local { stop(now: now, reason: .locked) }
             let point = device.actual(position)
             guard device.post(.lockShortcut(.down), at: point), device.post(.lockShortcut(.up), at: point)
             else { onProblem("未能向本机投递锁屏快捷键。"); return }
             return
         }
         let id = command.id
-        if case .request(let pointID, let at, let offer) = command {
-            guard now - arrival <= 0.85, enabled, role == .local, incoming == nil,
+        if case .request(let pointID, let at) = command {
+            guard now - arrival <= 0.85, enabled, !displayChangePending, role == .local,
                   localKeys.neutral, !retired.contains(pointID),
-                  offer == nil || (dragging?.enabled == true && offer?.valid == true),
                   at.bounded, layout?.local.contains(at) == true else {
-                send(.stop(pointID, nil))
+                send(.stop(pointID, nil, reason: ControlEnd.unavailable.wireValue))
                 return
             }
-            incoming = offer
             role = .reserved
             trace = ControlTrace(origin: arrival)
             trace.receipt(.reserved, at: arrival, handled: now)
@@ -346,23 +341,7 @@ final class InputSession {
         case .request, .keyboardReady, .keyboard, .lockScreen: break
         case .accepted:
             guard role == .requesting, !awaitingPointer else { return }
-            if outgoing != nil {
-                guard localKeys.primaryOnly, dragging?.releaseSource(at: position) == true else {
-                    stop(now: now)
-                    return
-                }
-                localKeys.endFileDrag()
-                primaryHeld = true
-            }
-            guard localKeys.neutral else { stop(now: now); return }
-            // park() may activate DeskBlend and change the current input source.
-            let before = ProcessInfo.processInfo.systemUptime
-            keyboard.poll(now: now, driving: false, force: true)
-            let ready = now + (ProcessInfo.processInfo.systemUptime - before)
-            expireIfNeeded(ready)
-            guard activeID == id, role == .requesting else { return }
-            awaitingPointer = true
-            startDriving(id, now: ready)
+            beginAcceptedControl(id, now: now)
         case .start:
             guard role == .reserved else { return }
             receptionID = UUID()
@@ -373,10 +352,16 @@ final class InputSession {
             router.pause(now: now)
             let move = InputFrame(.move(delta: .zero, drag: nil, pressure: 0))
             guard device.post(move, at: position) else { deliveryFailed(now); return }
-            if let incoming, dragging?.begin(incoming, at: position) != true { stop(now: now) }
+            trace.mark(.receiving, at: now)
         case .event(_, let index, let input):
             guard role == .receiving, index > counter else { return }
             guard input.valid else { deliveryFailed(now); return }
+            let actual = device.actual(position)
+            if layout.local.contains(actual) { position = actual }
+            if let first = originalMoves.first, !safeToCombine(input, first: first, layout: layout) {
+                for move in originalMoves { receive(move, now: now, arrived: arrival) }
+                return
+            }
             counter = index
             deliver(input, layout: layout, now: now)
         case .pulse:
@@ -386,47 +371,39 @@ final class InputSession {
             }
         case .feedback:
             if role == .driving && haptics { device.haptic() }
-        case .stop(_, let point, let offer):
+        case .stop(_, let point, let wireReason):
             let validPoint = point.flatMap { layout.local.contains($0) ? $0 : nil }
-            let canReturn = role == .driving && primaryHeld && outgoing == nil
-            stop(now: now, notify: false, destination: validPoint)
-            if let offer {
-                guard canReturn, let validPoint, offer.valid, dragging?.enabled == true,
-                      dragging?.begin(offer, at: validPoint) == true else { dragging?.discard(offer.id); return }
-                incoming = offer
-                position = validPoint
-            }
+            let reason = validPoint == nil ? (wireReason.flatMap(ControlEnd.init(wireValue:)) ?? .peer) : .edge
+            stop(now: now, reason: reason, notify: false, destination: validPoint)
+        }
+    }
+
+    // Combined moves are monotone on each axis. Both endpoints must stay
+    // inside the same display, clear of the seam's 1.5-point capture zone.
+    // At an edge, count only the original pushes that actually reached it.
+    private func safeToCombine(_ input: InputFrame, first: InputCommand, layout: DisplayLayout) -> Bool {
+        guard injected.neutral, case .event(_, let index, _) = first, index > counter,
+              case .move(let delta, nil, _) = input.action else { return false }
+        let end = position + CGPoint(x: delta.x * speed, y: delta.y * speed)
+        return layout.local.contains { monitor in
+            let interior = monitor.rect.insetBy(dx: 2, dy: 2)
+            return interior.hasPoint(position) && interior.hasPoint(end)
         }
     }
 
     private func deliver(_ input: InputFrame, layout: DisplayLayout, now: TimeInterval) {
-        if incoming == nil {
-            let actual = device.actual(position)
-            if layout.local.contains(actual) { position = actual }
-        }
         if case .move(let delta, let drag, _) = input.action {
             let diff = CGPoint(x: delta.x * speed, y: delta.y * speed)
             let next = layout.local.constrained(position + diff, from: position)
-            if incoming == nil, drag == 0, injected.primaryOnly,
-               let (offer, edge) = fileCrossing(next, diff, layout, now) {
-                if dragging?.releaseSource(at: next) == true {
-                    injected.endFileDrag()
-                    stop(now: now, destination: edge.target, returning: offer)
-                    return
-                }
-                dragging?.discard(offer.id)
-            }
-            if incoming == nil, drag == nil, injected.neutral,
+            if drag == nil, injected.neutral,
                let edge = router.push(at: next, by: diff, resistance: resistance, now: now) {
-                stop(now: now, destination: edge.target)
+                stop(now: now, reason: .edge, destination: edge.target)
                 return
             }
             position = next
         }
-        if incoming != nil { handleFile(input, now: now); return }
-        observePress(input)
         guard device.post(input, at: position) else { deliveryFailed(now); return }
-        onPosted()
+        if let elapsed = onPosted() { posting.record(seconds: elapsed) }
         injected.apply(input, now: now)
         onDelivered(input)
         if case .gesture(let g) = input.action, g.kind == .pressure, let activeID {
@@ -435,38 +412,9 @@ final class InputSession {
             forcePressed = pressed
         }
     }
-    private func observePress(_ frame: InputFrame) {
-        guard let dragging, dragging.enabled else { return }
-        switch frame.action {
-        case .button(0, true, _, _): dragging.pressed()
-        case .button(0, false, _, _), .key(53, .down, _, _): dragging.releasedButton()
-        default: break
-        }
-    }
-    private func fileCrossing(_ point: CGPoint, _ delta: CGPoint, _ layout: DisplayLayout,
-                              _ now: TimeInterval) -> (FileOffer, Crossing)? {
-        guard let dragging, dragging.enabled else { return nil }
-        dragging.approach(point, layout: layout)
-        guard let edge = router.push(at: point, by: delta, resistance: resistance, now: now),
-              let offer = dragging.prepare(), offer.valid else { return nil }
-        return (offer, edge)
-    }
-    private func handleFile(_ frame: InputFrame, now: TimeInterval) {
-        switch frame.action {
-        case .move:
-            if dragging?.update(at: position, ended: false) != true { stop(now: now) }
-        case .button(0, false, _, _):
-            if dragging?.update(at: position, ended: true) == true { incoming = nil }
-            else { stop(now: now) }
-        case .key(53, .down, _, _): stop(now: now)
-        default: break
-        }
-    }
-    func cancelFileDrag(now: TimeInterval) {
-        if incoming != nil || outgoing != nil { stop(now: now) }
-    }
+
     private func deliveryFailed(_ now: TimeInterval) {
-        stop(now: now)
+        stop(now: now, reason: .delivery)
         onProblem("目标端未能重建输入，请检查事件权限和手势接口。")
     }
 
@@ -478,7 +426,7 @@ final class InputSession {
         guard activeID != nil else { return }
         if !active {
             trace.mark(.lost, at: now)
-            if role == .driving { stop(now: now) }
+            if role == .driving || (role == .requesting && awaitingPointer) { stop(now: now, reason: .focus) }
             return
         }
         guard role == .requesting, awaitingPointer, let id = activeID else { return }
@@ -491,7 +439,20 @@ final class InputSession {
 
     // AppKit activation can complete on a later run loop turn. The original
     // request deadline still applies and input stays local until capture.
+    private func beginAcceptedControl(_ id: UUID, now: TimeInterval) {
+        guard localKeys.neutral else { stop(now: now, reason: .localInput); return }
+        // park() may activate DeskBlend and change the current input source.
+        let before = ProcessInfo.processInfo.systemUptime
+        keyboard.poll(now: now, driving: false, force: true)
+        let ready = now + (ProcessInfo.processInfo.systemUptime - before)
+        expireIfNeeded(ready)
+        guard activeID == id, role == .requesting else { return }
+        awaitingPointer = true
+        startDriving(id, now: ready)
+    }
+
     private func startDriving(_ id: UUID, now: TimeInterval) {
+        guard !preparingStart else { return }
         let before = ProcessInfo.processInfo.systemUptime
         let capture = device.park()
         // Activation may run callbacks synchronously, or finish after the deadline.
@@ -502,24 +463,43 @@ final class InputSession {
             if trace.marks[.waiting] == nil { trace.mark(.waiting, at: now) }
             return
         }
+        if capture == .secureInput { stop(now: finished, reason: .secure); return }
+        if capture == .permissionDenied {
+            stop(now: finished, reason: .permission)
+            onProblem("输入权限暂不可用，已取消交接。")
+            return
+        }
+        guard capture != .lostFocus, device.pointerFocus == .current else {
+            stop(now: finished, reason: .focus)
+            return
+        }
         guard capture == .held, device.maintainAnchor() else {
-            stop(now: now)
+            stop(now: finished, reason: .anchor)
             onProblem("未能隐藏并固定本机指针，已取消交接。")
             return
         }
-        trace.mark(.held, at: finished)
+        preparingStart = true
+        defer { preparingStart = false }
+        keyboard.beginDriving(now: finished)
+        let ready = now + (ProcessInfo.processInfo.systemUptime - before)
+        expireIfNeeded(ready)
+        guard activeID == id, role == .requesting else { return }
+        guard device.pointerFocus == .current else { stop(now: ready, reason: .focus); return }
+        guard holdPointer(now: ready) else { return }
+        trace.mark(.held, at: ready)
         awaitingPointer = false
+        drivingSince = ready
         role = .driving
-        lastLive = now
-        lastPulse = now
+        lastLive = ready
+        lastPulse = ready
         counter = 0
-        keyboard.beginDriving(now: now)
         send(.start(id))
     }
 
     private func holdPointer(now: TimeInterval) -> Bool {
         guard device.maintainAnchor() else {
-            stop(now: now)
+            guard device.pointerFocus == .current else { stop(now: now, reason: .focus); return false }
+            stop(now: now, reason: .anchor)
             onProblem("本机指针固定已失效，控制权已返回。可再次跨屏。")
             return false
         }
@@ -531,53 +511,68 @@ final class InputSession {
         expireIfNeeded(now)
         _ = localKeys.expireGestures(now: now)
         if awaitingPointer, let activeID { startDriving(activeID, now: now); return }
-        if enabled { keyboard.poll(now: now, driving: role == .driving) }
-        guard let activeID, role == .driving || role == .receiving else { return }
         if role == .driving && !holdPointer(now: now) { return }
-        if role == .receiving {
-            for release in injected.expireGestures(now: now) { _ = device.post(release, at: position) }
-        }
-        if now - lastPulse >= 0.25 {
+        if let activeID, role == .driving || role == .receiving, now - lastPulse >= 0.25 {
             lastPulse = now
             trace.mark(.pulseSent, at: now)
             send(.pulse(activeID))
         }
+        if role == .receiving {
+            for release in injected.expireGestures(now: now) { _ = device.post(release, at: position) }
+        }
+        if enabled { keyboard.poll(now: now, driving: role == .driving) }
     }
     private func expireIfNeeded(_ now: TimeInterval) {
-        guard let activeID else { return }
+        guard activeID != nil else { return }
         let limit: TimeInterval = (role == .reserved || role == .requesting) ? 0.85 : 1.4
         if now - lastLive > limit {
-            let reason = switch role {
-            case .requesting where awaitingPointer: "等待固定本机指针超时"
-            case .requesting: "等待对端确认接管超时"
-            case .reserved: "等待对端开始控制超时"
-            default: "控制心跳超时"
+            let reason: ControlEnd = switch role {
+            case .requesting where awaitingPointer: .captureTimeout
+            case .requesting: .acceptanceTimeout
+            case .reserved: .startTimeout
+            default: .heartbeatTimeout
             }
-            trace.reason = reason
+            trace.reason = reason.rawValue
             trace.mark(.expired, at: now)
-            expiredSession = (activeID, now)
-            lastTimeout = trace
-            stop(now: now)
-            onProblem(reason + "，已返回本机。可再次跨屏。")
+            stop(now: now, reason: reason)
+            onProblem(reason.rawValue + "，已返回本机。可再次跨屏。")
         }
     }
 
-    func stop(now: TimeInterval, notify: Bool = true, destination: CGPoint? = nil, returning: FileOffer? = nil) {
-        if let outgoing { dragging?.discard(outgoing.id) }
-        if incoming != nil { dragging?.cancel() }
-        incoming = nil
-        outgoing = nil
-        primaryHeld = false
-        dragging?.releasedButton()
+    private func retryDelay(after reason: ControlEnd, now: TimeInterval) -> TimeInterval {
+        // Shorten only the gate for a new edge push. Never recapture or
+        // reactivate on a timer, a manual takeover or ambiguous focus.
+        guard plainEdgeRequest else { return 0.32 }
+        if reason == .anchor { return 0.15 }
+        if reason == .focus, let drivingSince, now <= drivingSince + 0.15,
+           trace.marks[.activationRequested] != nil, device.pointerFocus == .previous { return 0.08 }
+        return 0.32
+    }
+
+    func stop(now: TimeInterval, reason: ControlEnd = .manual, notify: Bool = true,
+              destination: CGPoint? = nil) {
+        let delay = retryDelay(after: reason, now: now)
+        plainEdgeRequest = false
+        drivingSince = nil
         let previous = role
         let id = activeID
         activeID = nil
         receptionID = nil
         role = .local
+        receiverMotion = ReceiverMotion()
         forcePressed = false
         counter = 0
-        router.pause(now: now)
+        router.pause(now: now, duration: delay)
         if let id {
+            trace.tick(at: now)
+            let record = ControlRecord(role: previous, reason: reason, trace: trace, now: now, posting: posting)
+            if trace.marks[.expired] != nil {
+                expiredSession = (id, now, record.id)
+                lastTimeout = trace
+            }
+            history.insert(record, at: 0)
+            posting = TimingMetrics.Distribution()
+            if history.count > 30 { history.removeLast() }
             retired.append(id)
             if retired.count > 64 { retired.removeFirst() }
         }
@@ -589,6 +584,6 @@ final class InputSession {
             let active = device.restore(to: destination)
             if destination != nil { keyboard.returnToLocal(now: now, afterActivation: active) }
         }
-        if let id, notify { send(.stop(id, destination, files: returning)) }
+        if let id, notify { send(.stop(id, destination, reason: reason.wireValue)) }
     }
 }

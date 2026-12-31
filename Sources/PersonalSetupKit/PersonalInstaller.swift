@@ -157,6 +157,9 @@ package struct PersonalInstaller {
             stage = .startup
             starting = true
             try startAndWait()
+            // Registration alone does not mean the new process can read the
+            // original keychain item. Keep the backup until it proves access.
+            if migrating, let upgrade { try upgrade.confirm(.readBack) }
             return old == nil ? .installed : .updated
         } catch {
             // Authorization is stored in the fixed system keychain service and

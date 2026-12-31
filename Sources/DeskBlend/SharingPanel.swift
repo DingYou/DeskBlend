@@ -50,7 +50,7 @@ struct SharingPanel: View {
                        detail: "同步文字、富文本、链接和图片。截图时按住 Control 可直接复制。",
                        tint: Theme.blue)
                 option(\.files, icon: "folder", title: "文件传输",
-                       detail: "在访达按 ⌘C，等文件就绪后在对端按 ⌘V。原件保留，重名时自动编号。",
+                       detail: "配合共享剪贴板，在两台 Mac 之间复制文件和文件夹。原件保留在发送端。",
                        tint: Theme.teal)
             }
         }

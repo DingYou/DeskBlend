@@ -55,6 +55,7 @@ import Testing
         left.grants.secure = true
         left.tap.interrupted(.secure)
         try await eventually { target.role == .local && source.role == .local }
+        #expect(source.history.first?.reason == .secure)
         let before = right.keyboard.frames.count
         let handled = source.local(.init(.key(code: 0, action: .down, keyboard: 40, repeated: false)),
                                    at: .zero, now: a.now)

@@ -27,6 +27,10 @@ struct LoginManagementTests {
         login.inspect = { .init(personal: true, state: .enabled) }
         await login.refresh()
         #expect(statuses == 1 && login.installation == .unavailable && login.issue != nil)
+        login.operation = { _ in .keychain(-25308) }
+        await login.refresh()
+        #expect(login.installation == .keychain && login.setupAction == nil && login.profile == nil)
+        #expect(login.issue?.contains("钥匙串") == true && login.issue?.contains("-25308") == true)
         login.operation = { _ in .denied }
         await login.refresh()
         #expect(login.installation == .denied && login.profile == nil)

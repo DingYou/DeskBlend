@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 import Observation
 
@@ -7,7 +6,7 @@ final class TransferJob: Identifiable {
     let id: UUID
     let offer: FileOffer
     let index: Int
-    let destination: URL?
+    let destination: FileDestination?
     var sending: Bool { destination == nil }
     var label: FileLabel { offer.items[index] }
     var total: Int64?
@@ -22,7 +21,7 @@ final class TransferJob: Identifiable {
     @ObservationIgnored private var updated: TimeInterval = 0
     @ObservationIgnored private var started: TimeInterval = 0
 
-    init(id: UUID, offer: FileOffer, index: Int, destination: URL?) {
+    init(id: UUID, offer: FileOffer, index: Int, destination: FileDestination?) {
         self.id = id
         self.offer = offer
         self.index = index
@@ -70,8 +69,7 @@ final class FileTransfers {
         var unclaimed: Set<Int>
         var last: TimeInterval
     }
-    // Clipboard items and Finder promises may arrive one at a time, in any
-    // order. Keep a started selection alive across gaps between individual jobs.
+    // Keep a started selection alive across gaps between individual files.
     private struct Batch {
         var completed: Set<Int> = []
         var last: TimeInterval
@@ -94,22 +92,13 @@ final class FileTransfers {
         grants[files.offer.id] = Grant(selection: files, unclaimed: Set(files.urls.indices), last: now)
         return files.offer
     }
-    func providers(for offer: FileOffer) -> [NSFilePromiseProvider] {
-        guard link.effective.files, offer.valid else { return [] }
-        let session = link.generation
-        return offer.items.enumerated().map { index, label in
-            FilePromise.make(label) { [weak self] url in
-                guard let self, self.link.generation == session else { throw TransferError.disconnected }
-                _ = try await self.fetch(offer, index: index, destination: url)
-            }
-        }
-    }
-    func fetch(_ offer: FileOffer, index: Int, destination: URL) async throws -> URL {
+    func fetch(_ offer: FileOffer, index: Int, destination: URL, in folder: TransferDirectory? = nil) async throws -> URL {
         try Task.checkCancellation()
         guard link.effective.files, offer.valid, offer.items.indices.contains(index), destination.isFileURL,
               !cancelled.contains(offer.id) else { throw TransferError.cancelled }
         guard active.count < 66 else { throw TransferError.busy }
-        let job = TransferJob(id: UUID(), offer: offer, index: index, destination: destination)
+        let target = try FileDestination(destination, in: folder)
+        let job = TransferJob(id: UUID(), offer: offer, index: index, destination: target)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 job.completion = continuation
@@ -122,8 +111,7 @@ final class FileTransfers {
             }
         }
     }
-    /// Many Finder promises can be redeemed at once. Keep just one in flight
-    /// per direction, with independent cancellation for each selection.
+    /// Keep one file in flight per direction and cancel each selection independently.
     private func pump() {
         guard let job = active.first(where: { !$0.sending }), job.worker == nil else { return }
         message = nil
@@ -182,7 +170,7 @@ final class FileTransfers {
             guard let job = download(id), let destination = job.destination else { return }
             guard job.sink == nil else { fail(job, .invalid); return }
             do {
-                job.sink = try FileSink(destination: destination, label: job.label, total: total, entries: count)
+                job.sink = try FileSink(target: destination, label: job.label, total: total, entries: count)
                 job.total = total
                 job.touch()
             } catch { fail(job, error as? TransferError ?? .disk) }

@@ -2,7 +2,9 @@ import CryptoKit
 import Foundation
 import LoginKit
 import PersonalSetupKit
+import Security
 import Testing
+@testable import DeskBlend
 
 /// Read the real signed bytes, never execute an archived installer or access a system job.
 private enum Archive {
@@ -26,12 +28,16 @@ private enum Archive {
         try #require(Set(entries) == ["DeskBlend.app", "使用说明.md"])
         let app = directory.appendingPathComponent("DeskBlend.app")
         try #require(!FileManager.default.fileExists(atPath: app.appendingPathComponent("Contents/Library/LaunchDaemons").path))
-        let tool = PersonalIdentity.helper(in: app)
-        try #require(LoginSigning.setupPin(tool) != nil)
-        let bytes = try section(in: tool)
-        let payload = try PropertyListDecoder().decode(PersonalComponents.self, from: bytes).bind(to: app)
+        let payload = try readPayload(app)
         try #require(payload.identity.version == version && payload.identity.build == build)
         return payload
+    }
+
+    static func readPayload(_ app: URL) throws -> PersonalPayload {
+        let tool = PersonalIdentity.helper(in: app)
+        _ = try PersonalIdentity.read(app)
+        let bytes = try section(in: tool)
+        return try PropertyListDecoder().decode(PersonalComponents.self, from: bytes).bind(to: app)
     }
 
     private static func output(_ executable: String, _ arguments: [String]) throws -> String {
@@ -60,6 +66,67 @@ private enum Archive {
 }
 
 @Suite(.serialized) struct PersonalArchiveTests {
+    /// Supply a signed service under previous/ and an all-signed build under next/.
+    /// Only read the apps. Service transitions use a temporary root and fake jobs.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["DESKBLEND_SIGNED_SERVICES"] != nil))
+    @MainActor func signedServiceBuildsShareOneIdentityButHaveDifferentPins() async throws {
+        let folder = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["DESKBLEND_SIGNED_SERVICES"]))
+        let previous = folder.appendingPathComponent("previous/DeskBlend.app")
+        let current = folder.appendingPathComponent("next/DeskBlend.app")
+        let update = try LocalUpdate(source: current, target: previous).plan()
+        #expect(update.new.build > update.old.build)
+        let (fixture, next) = try await SetupFixture.prepared { f in
+            let old = try Archive.readPayload(previous)
+            let next = try Archive.readPayload(current)
+            let signer = try #require(old.pins.daemonSigner)
+            try #require(old.identity.controllerSigner == signer && next.identity.controllerSigner == signer)
+            try #require(next.pins.daemonSigner == signer && old.pins.daemon != next.pins.daemon)
+            try #require(next.pins.agentSigner == signer && old.pins.agent != next.pins.agent)
+            let helper = PersonalIdentity.helper(in: current)
+            #expect(LoginSigning.setupPin(helper, controllerSigner: signer) == next.identity.tool)
+            #expect(LoginSigning.setupPin(helper) == nil)
+            #expect(LoginSigning.personalPin(helper, role: .agent, controllerSigner: signer) == nil)
+            try #require(try f.installer.apply(old) == .installed)
+            let plan = try PersonalInventory(paths: f.paths).plan(for: next.identity)
+            try #require(plan.transitionPins?.daemonSigner == signer)
+            #expect(plan.transitionPins?.agentSigner == old.pins.agentSigner)
+            let failure = UpgradeTransaction(exchange: { step in
+                switch step {
+                case .prepare: return .ready
+                case .retire:
+                    try #require(f.paths.loadPins() == plan.transitionPins && f.paths.matchesComponents(old.pins))
+                    return .cleared
+                case .readBack:
+                    try #require(f.paths.loadPins() == next.pins && f.paths.matchesComponents(next.pins))
+                    return .keychain
+                }
+            }, verify: {})
+            let installer = PersonalInstaller(paths: f.paths, system: f.jobs, upgrade: failure)
+            #expect(throws: UpgradeFailure(.newKeychain, restored: true)) {
+                try installer.apply(.upgrade, payload: next, confirmed: plan)
+            }
+            try #require(f.jobs.active && f.paths.loadPins() == old.pins && f.paths.matchesComponents(old.pins))
+            return next
+        }
+        func daemonCode() throws -> SecStaticCode {
+            var file: SecStaticCode?
+            try #require(SecStaticCodeCreateWithPath(fixture.paths.daemon as CFURL, [], &file) == errSecSuccess)
+            return try #require(file)
+        }
+        var oldRule: SecRequirement?
+        try #require(SecCodeCopyDesignatedRequirement(try daemonCode(), [], &oldRule) == errSecSuccess)
+        let requirement = try #require(oldRule)
+        try await ServiceUpgradeTests.verifyPairedUpgrade(fixture, next: next)
+        #expect(try SecStaticCodeCheckValidity(daemonCode(), [], requirement) == errSecSuccess)
+        #expect(LoginSigning.personalPin(fixture.paths.daemon, role: .daemon) == nil)
+        #expect(LoginSigning.personalPin(fixture.paths.daemon, role: .daemon,
+                                         controllerSigner: String(repeating: "0", count: 64)) == nil)
+        #expect(LoginSigning.personalPin(fixture.paths.agent, role: .agent) == nil)
+        #expect(LoginSigning.personalPin(fixture.paths.agent, role: .agent,
+                                         controllerSigner: String(repeating: "0", count: 64)) == nil)
+        #expect(LoginSigning.setupPin(fixture.paths.agent, controllerSigner: next.pins.agentSigner) == nil)
+    }
+
     @Test(.serialized, .enabled(if: ProcessInfo.processInfo.environment["DESKBLEND_LOGIN_UPGRADE_ARCHIVES"] != nil),
           arguments: ["1.2.18", "1.3.6"])
     @MainActor func upgradesPairedServiceTo137(_ version: String) async throws {
@@ -105,6 +172,10 @@ private enum Archive {
         var failOnce = true
         let migration = UpgradeTransaction(exchange: { step in
             if step == .prepare { return .ready }
+            if step == .readBack {
+                try #require(f.paths.loadPins() == next.pins && f.paths.matchesComponents(next.pins))
+                return broker.handle(.status, from: admin) == .status(initial?.profile) ? .cleared : .failed
+            }
             try #require(f.paths.loadPins() == plan.transitionPins && f.paths.matchesComponents(old.pins))
             try #require(f.jobs.active && f.paths.matchesJobs())
             try #require(broker.handle(.status, from: admin) == .status(initial?.profile))

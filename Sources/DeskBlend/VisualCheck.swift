@@ -273,7 +273,8 @@ enum VisualCheck {
             ignoreWrites.withLock { $0 = false }
             simulateConflict.withLock { $0 = true }
             model.colorSync.displaysChanged()
-            brightness.displaysChanged()
+            // Begin a fresh detection scenario after the simulated write failures.
+            brightness.displaysChanged(retry: true)
             try await waitFor {
                 model.colorSync.panels.map(\.issue) == [.conflict, .extendedRange] &&
                     brightness.panels.map(\.issue) == [.identity, .extended]
@@ -459,14 +460,13 @@ enum VisualCheck {
                 try await capture("access-pad-stopped")
                 let edgePad = LoginPad(frame: .zero)
                 let prompt = EdgePrompt()
-                prompt.message = "请点击对端密码框，再输入"
+                prompt.message = EdgePrompt.readyMessage
                 win.contentView = NSHostingView(rootView: LockEdgeBanner(peer: peer.name, prompt: prompt, pad: edgePad))
                 win.setContentSize(.init(width: 380, height: 68))
                 try await capture("access-edge")
                 guard edgePad.bounds.size == CGSize(width: 380, height: 68),
                       win.makeFirstResponder(edgePad) else { throw WireError.invalidSize }
                 win.appearance = NSAppearance(named: .darkAqua)
-                prompt.message = "正在向对端输入，请确认焦点"
                 try await capture("access-edge-dark")
                 win.appearance = NSAppearance(named: .aqua)
                 peerAccess.console = { .desktop }

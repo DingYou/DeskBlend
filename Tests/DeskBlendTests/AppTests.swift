@@ -140,12 +140,19 @@ import Testing
     }
 
     @Test func reopeningUsesTheSameBundleAndPreservesThePair() async throws {
-        let pair = try PairFixture()
-        let app = AppModel(connections: pair.a)
-        defer { app.terminate(); pair.stop() }
+        let pair = try PairFixture(), desktop = Desktop()
+        let app = try desktop.app(pair.a)
+        defer { app.terminate(); pair.stop(); desktop.cleanUp() }
         try await pair.connect()
         try await pair.pair()
         let peer = try #require(pair.vaultA.record?.pin)
+        desktop.console = .locked
+        await app.reopenForPermissions(open: { _, _ in
+            Issue.record("Reopened while locked")
+            return 42
+        }, quit: { Issue.record("Quit while locked") })
+        #expect(app.running && pair.a.online?.pin == peer)
+        desktop.console = .desktop
         var quit = false
         await app.reopenForPermissions(open: { url, config in
             #expect(url == Bundle.main.bundleURL)
@@ -214,9 +221,9 @@ import Testing
 
     @Test(arguments: [false, true])
     func failedReopenKeepsTheAppAndRestartsDiscovery(reusedOldProcess: Bool) async throws {
-        let pair = try PairFixture()
-        let app = AppModel(connections: pair.a)
-        defer { app.terminate(); pair.stop() }
+        let pair = try PairFixture(), desktop = Desktop()
+        let app = try desktop.app(pair.a)
+        defer { app.terminate(); pair.stop(); desktop.cleanUp() }
         try await pair.connect()
         try await pair.pair()
         let peer = try #require(pair.a.online?.pin)

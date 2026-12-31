@@ -132,6 +132,27 @@ import Testing
         }
     }
 
+    @Test func unsupportedHandoffDoesNotStartPointerControlOrDiscardLaterInput() throws {
+        let id = UUID()
+        let body = Data("""
+        {"input":{"_0":{"request":{"_0":"\(id)","_1":[4,20],"files":{"id":"\(UUID())","items":[{"name":"sample","directory":false}]}}}}}
+        """.utf8)
+        let extended = withUnsafeBytes(of: UInt32(body.count).bigEndian) { Data($0) } + body
+        let pointer = Packet.input(.request(id, CGPoint(x: 4, y: 20)))
+        let stop = Packet.input(.stop(id, nil))
+        let normal = try WireCodec.encode(pointer) + WireCodec.encode(stop)
+        var decoder = WireCodec()
+        #expect(try decoder.append(extended + normal) == [pointer, stop])
+        #expect(decoder.bufferedBytes == 0)
+    }
+
+    @Test func inputStopReasonSurvivesTheWire() throws {
+        let id = UUID()
+        let packet = Packet.input(.stop(id, nil, reason: ControlEnd.focus.wireValue))
+        var decoder = WireCodec()
+        #expect(try decoder.append(WireCodec.encode(packet)) == [packet])
+    }
+
     @Test func boundedFramesSurviveChunks() throws {
         let packet = Packet.ping(2345)
         let encoded = try WireCodec.encode(packet)

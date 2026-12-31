@@ -52,6 +52,15 @@ import Testing
         case .capture, .delivery: break
         }
         try await eventually { sender.role == .local && receiver.role == .local }
+        let cause: ControlEnd = switch fault {
+        case .activation: .captureTimeout
+        case .capture, .anchor: .anchor
+        case .gesture: .gesture
+        case .delivery: .delivery
+        case .senderTimeout, .receiverTimeout: .heartbeatTimeout
+        }
+        #expect(sender.history.first?.reason == cause)
+        #expect(receiver.history.first?.reason == cause)
         #expect(a.lastInputIssue != nil || b.lastInputIssue != nil)
         #expect(!left.keyboard.parked && sender.enabled && receiver.enabled)
         #expect(a.inputRequested && b.inputRequested && a.exchange.link.generation == original)
@@ -72,6 +81,36 @@ import Testing
         _ = sender.local(.init(.move(delta: movement, drag: nil, pressure: 0)), at: point, now: a.now + 2)
         try await eventually { sender.role == .driving && receiver.role == .receiving }
         #expect(right.keyboard.frames.count == oldCount + 1)
+    }
+
+    @Test(arguments: [ControlEnd.permission, .filter, .filterTimeout, .emergency, .locked, .layout, .disconnected, .stopped])
+    func interruptionsKeepTheirOriginalCause(_ cause: ControlEnd) async throws {
+        let pair = try PairFixture(), left = Desktop(), right = Desktop()
+        defer { pair.stop(); left.cleanUp(); right.cleanUp() }
+        let a = try left.app(pair.a), b = try right.app(pair.b)
+        defer { a.terminate(); b.terminate() }
+        try await pair.connect()
+        try await pair.pair()
+        a.setSharing(true)
+        b.setSharing(true)
+        let sender = a.desk.session
+        try await eventually { sender.enabled && b.desk.session.enabled }
+        sender.takeOver(now: a.now)
+        try await eventually { sender.role == .driving && b.desk.session.role == .receiving }
+        switch cause {
+        case .permission: left.grants.post = false; a.refreshPermissions()
+        case .filter: left.tap.interrupted(.disabled)
+        case .filterTimeout: left.tap.interrupted(.timeout)
+        case .emergency: left.tap.escape()
+        case .locked: a.reportedLock(true)
+        case .layout: a.desk.updateScreens([Monitor("changed", 0, 0, 1000, 700)])
+        case .disconnected: pair.a.disconnectCurrent()
+        case .stopped: a.setSharing(false)
+        default: Issue.record("Unexpected test cause")
+        }
+        try await eventually { sender.role == .local }
+        #expect(sender.history.count == 1 && sender.history.first?.reason == cause)
+        #expect(!left.keyboard.parked)
     }
 
     @Test(arguments: [true, false])
@@ -258,10 +297,19 @@ import Testing
         try await eventually { ready() }
         left.tap.stop() // no event-tap callback
         try await eventually { ready() }
+        let channel = try #require(pair.a.activeMetrics)
         a.desk.updateScreens([]) // display reconfiguration without a second notification
-        try await eventually { pair.b.online == nil }
-        try await pair.connect()
+        try await eventually { !b.desk.session.enabled }
+        try #require(pair.a.activeMetrics === channel && pair.b.online != nil)
         try await eventually { ready() }
+        #expect(pair.a.activeMetrics === channel)
+        a.desk.session.takeOver(now: a.now)
+        try await eventually { a.desk.session.role == .driving && b.desk.session.role == .receiving }
+        a.desk.session.stop(now: a.now)
+        try await eventually { b.desk.session.role == .local }
+        b.desk.session.takeOver(now: b.now)
+        try await eventually { b.desk.session.role == .driving && a.desk.session.role == .receiving }
+        #expect(pair.a.activeMetrics === channel)
     }
 
     @Test func failedFilterBacksOffAndCanBeCancelledOffline() async throws {
@@ -310,6 +358,9 @@ import Testing
         b.setSharing(true)
         try await eventually { a.desk.session.enabled && b.desk.session.enabled }
         a.desk.updateScreens([])
+        try await eventually { !b.desk.peerReady }
+        #expect(pair.a.online != nil && pair.b.online != nil)
+        pair.a.disconnectCurrent() // Also cover an independent physical link loss while displays are unavailable.
         try await eventually { pair.b.online == nil }
         try await pair.connect()
         try await eventually { pair.a.online != nil && pair.b.online != nil }

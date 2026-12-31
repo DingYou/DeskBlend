@@ -19,10 +19,11 @@ let package = Package(
             .linkedFramework("IOKit"), .linkedFramework("Carbon"),
             .linkedFramework("CoreGraphics")
         ]),
+        .target(name: "SystemKeychain", linkerSettings: [.linkedFramework("Security")]),
         .target(name: "LoginKit"),
         .target(name: "PersonalSetupKit", dependencies: ["LoginKit"]),
-        .executableTarget(name: "DeskBlendSetup", dependencies: ["PersonalSetupKit", "LoginKit"]),
-        .executableTarget(name: "DeskBlendService", dependencies: ["LoginKit"]),
+        .executableTarget(name: "DeskBlendSetup", dependencies: ["PersonalSetupKit", "LoginKit", "SystemKeychain"]),
+        .executableTarget(name: "DeskBlendService", dependencies: ["LoginKit", "SystemKeychain"]),
         .executableTarget(name: "DeskBlendLogin", dependencies: ["LoginKit"]),
         .executableTarget(name: "DeskBlend", dependencies: ["AudioBridge", "GestureBridge", "LoginKit", "PersonalSetupKit"],
                           linkerSettings: [.linkedFramework("IOKit"), .linkedFramework("CoreGraphics")]),

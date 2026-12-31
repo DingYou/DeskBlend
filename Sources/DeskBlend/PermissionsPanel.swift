@@ -2,6 +2,65 @@ import AppKit
 import ApplicationServices
 import SwiftUI
 
+private struct ControlHistoryPanel: View {
+    let records: [ControlRecord]
+
+    private func handoffTime(_ ms: Int) -> String { ms == 0 ? "<1 ms" : "\(ms) ms" }
+
+    var body: some View {
+        Panel {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("控制会话").font(.system(size: 15, weight: .semibold))
+                    Spacer()
+                    Text("最近 \(records.count) 次 · 仅本机内存").font(.caption).foregroundStyle(.secondary)
+                }
+                let handoffs = records.compactMap(\.handoffMS).sorted()
+                HStack(spacing: 16) {
+                    if !handoffs.isEmpty {
+                        Text("交接 P95  \(handoffTime(handoffs[(95 * handoffs.count - 1) / 100]))")
+                    }
+                    Text("失焦  \(records.count { $0.reason == .focus })")
+                    Text("固定失败  \(records.count { $0.reason == .anchor })")
+                    Text("心跳超时  \(records.count { $0.reason == .heartbeatTimeout })")
+                }.font(.callout)
+                if let latest = records.first {
+                    Divider()
+                    detail(latest)
+                }
+                if records.count > 1 {
+                    DisclosureGroup("更早的会话（\(records.count - 1)）") {
+                        ForEach(records.dropFirst()) { record in
+                            Divider()
+                            detail(record)
+                        }
+                    }
+                }
+                Text("交接从本机请求或预留开始计时。迟到为主线程超出 50 ms 检查间隔的最长时间。")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }.monospacedDigit()
+        }
+    }
+
+    private func detail(_ record: ControlRecord) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(record.ended.formatted(.dateTime.month().day().hour().minute().second()))
+                Text(record.role.rawValue).foregroundStyle(.secondary)
+                Spacer()
+                Text(record.reason.rawValue).fontWeight(.medium)
+            }.font(.callout)
+            let handoff = record.handoffMS.map(handoffTime) ?? "未完成"
+            Text("持续 \(String(format: "%.2f", Double(record.durationMS) / 1000)) 秒 · 交接 \(handoff) · 迟到 \(record.lateMS) ms · 控制排队 \(record.queueMS) ms")
+                .font(.caption).foregroundStyle(.secondary)
+            if let post = record.posting.summary {
+                Text("投递 P99 \(Latency.format(post.p99)) ms · 最大 \(Latency.format(post.maximum)) ms · 超过 50 ms \(post.over50) 次 · 超过 100 ms \(post.over100) 次")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }.textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 private struct TimingPanel: View {
     let links: Connections
 
@@ -14,12 +73,14 @@ private struct TimingPanel: View {
                     Spacer()
                     Text("最近 60 秒 · 毫秒").font(.caption).foregroundStyle(.secondary)
                 }
-                Grid(alignment: .trailing, horizontalSpacing: 22, verticalSpacing: 7) {
+                Grid(alignment: .trailing, horizontalSpacing: 14, verticalSpacing: 7) {
                     GridRow {
                         Text("阶段").gridColumnAlignment(.leading)
                         Text("样本")
                         Text("中位数")
                         Text("P95")
+                        Text("P99")
+                        Text("最大")
                     }.font(.caption).foregroundStyle(.secondary)
                     ForEach(TimingMetrics.Stage.allCases, id: \.self) { stage in
                         let row = rows[stage]
@@ -28,10 +89,16 @@ private struct TimingPanel: View {
                             Text(String(row?.count ?? 0))
                             Text(Latency.format(row?.median))
                             Text(Latency.format(row?.p95))
+                            Text(Latency.format(row?.p99))
+                            Text(Latency.format(row?.maximum))
                         }
                     }
-                }.monospacedDigit()
-                Text("前五项来自连接探测。提交至回包包含对端处理。后三项为本机输入处理，投递完成后仍需系统显示。")
+                }.font(.callout).monospacedDigit()
+                if let post = rows[.post] {
+                    Text("投递超过 50 ms 共 \(post.over50) 次，其中超过 100 ms 共 \(post.over100) 次。")
+                        .font(.callout).monospacedDigit()
+                }
+                Text("前五项来自连接探测。提交至回包包含对端处理。投递完成后仍需系统显示。后台权限检查耗时不计入主线程阻塞。")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -145,6 +212,9 @@ struct PermissionsPanel: View {
                 }
             }
             if model.windowVisible {
+                if !model.desk.session.history.isEmpty {
+                    ControlHistoryPanel(records: model.desk.session.history)
+                }
                 if let trace = model.desk.session.lastTimeout {
                     Panel {
                         VStack(alignment: .leading, spacing: 8) {

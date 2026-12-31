@@ -60,13 +60,22 @@ final class Connections {
     private(set) var dialing = false
     @ObservationIgnored private var awaitingEstablishment: (channel: UUID, pairing: UUID)?
     @ObservationIgnored var onPairingEnded: (() -> Void)?
-    private(set) var latency = Latency()
+    private var publishedLatency = Latency()
+    var latency: Latency { publishedLatency.window(at: now) }
     var timings: [TimingMetrics.Stage: TimingMetrics.Summary] {
         // Aggregate only when the diagnostics view actually reads a new sample.
         guard !latency.samples.isEmpty, let activeID, let link = links[activeID] else { return [:] }
         return link.metrics.summary(now: now)
     }
-    @ObservationIgnored private(set) var inputArrival: TimeInterval?
+    var activeMetrics: TimingMetrics? { activeID.flatMap { links[$0]?.metrics } }
+
+    func measure<T>(_ stage: TimingMetrics.Stage, _ operation: () -> T) -> T {
+        guard let metrics = activeMetrics else { return operation() }
+        let start = now
+        defer { metrics.record(stage, from: start, to: now) }
+        return operation()
+    }
+    @ObservationIgnored private(set) var inputReceipt: PacketReceipt?
     @ObservationIgnored private var lastPublication: TimeInterval?
     @ObservationIgnored private var pendingPublication: Task<Void, Never>?
     private(set) var mode: LinkMode = .auto
@@ -340,8 +349,8 @@ final class Connections {
             if desktopAllowed, authorized(link), link.brightnessSync { onBrightnessSignal?(signal) }
         case .input(let command):
             guard desktopAllowed && authorized(link) else { return }
-            inputArrival = receipt.arrived
-            defer { inputArrival = nil }
+            inputReceipt = receipt
+            defer { inputReceipt = nil }
             onInput?(command)
         }
     }
@@ -419,9 +428,11 @@ final class Connections {
         guard supportsExchange, let activeID else { return nil }
         return transport?.exchangePath(for: activeID)
     }
-    func inputPosted() {
-        guard let inputArrival, let activeID, let link = links[activeID] else { return }
-        link.metrics.record(.post, from: inputArrival, to: now)
+    func inputPosted() -> TimeInterval? {
+        guard let inputArrival = inputReceipt?.arrived, let metrics = activeMetrics else { return nil }
+        let posted = now
+        metrics.record(.post, from: inputArrival, to: posted)
+        return posted - inputArrival
     }
 
     func publish(_ packet: Packet, captured: TimeInterval? = nil) {
@@ -483,7 +494,7 @@ final class Connections {
         showPairing()
         guard desktopAllowed, let attempt, attempt.state.complete, let peer = links[attempt.id]?.peer else { return }
         do {
-            let entry = TrustedPeer(pin: peer.pin, name: peer.name)
+            let entry = TrustedPeer(pin: peer.pin, name: peer.name, access: AccessGrant(edgeLockMode: .direct))
             try vault.save(entry)
             trusted = entry
             awaitingEstablishment = (attempt.id, attempt.state.id)
@@ -588,7 +599,7 @@ final class Connections {
         pendingPublication?.cancel()
         pendingPublication = nil
         lastPublication = nil
-        latency = Latency()
+        publishedLatency = Latency()
         if previous != nil {
             onColorRoute?(false)
             onBrightnessRoute?(false)
@@ -631,7 +642,7 @@ final class Connections {
         pendingPublication?.cancel()
         pendingPublication = nil
         lastPublication = now
-        latency = link.meter.display
+        publishedLatency = link.meter.display
     }
 
     private func ping(_ link: Channel, now: TimeInterval) {

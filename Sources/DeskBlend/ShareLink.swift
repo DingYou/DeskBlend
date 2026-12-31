@@ -40,6 +40,7 @@ final class ShareLink {
     @ObservationIgnored private var pipe: SharePipe?
     @ObservationIgnored private var retry: Task<Void, Never>?
     private let links: Connections
+    var activeMetrics: TimingMetrics? { links.activeMetrics }
 
     init(links: Connections) {
         self.links = links
@@ -54,8 +55,8 @@ final class ShareLink {
         local = value
         localID = UUID()
         if shared.common(with: effective) != .off {
-            // A change to clipboard permission must not strand a Finder
-            // promise (and conversely). Rekey the clipboard authorization.
+            // Keep in-flight transfers running when one permission changes.
+            // Rekey the clipboard authorization.
             advertise()
             changed()
         } else {

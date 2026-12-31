@@ -48,7 +48,7 @@ struct ClipHeader: Codable, Equatable, Sendable {
 }
 
 struct FileEntry: Codable, Equatable, Sendable {
-    let parts: [String]   // relative to a single promised root, [] for that root
+    let parts: [String]   // relative to a single selected root, [] for that root
     let size: Int64?     // nil denotes a directory
     let modified: Date?
 }

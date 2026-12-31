@@ -138,9 +138,10 @@ import Testing
         let now = Mutex(0.0)
         let level = Mutex<Double?>(221.8251)
         let lights = SimulatedBacklights()
-        var attached: [ColorScreen] = []
+        let attached = Mutex([ColorScreen]())
         let a = BrightnessSyncController(links: pair.a, defaults: settings, source: .init { level.withLock { $0 } },
-                                         access: lights.access, screens: { attached }, clock: { now.withLock { $0 } })
+                                         access: lights.access, screens: { attached.withLock { $0 } },
+                                         clock: { now.withLock { $0 } })
         let b = BrightnessSyncController(links: pair.b, defaults: settings, source: .init { nil },
                                          screens: { [] }, clock: { now.withLock { $0 } })
         defer { a.terminate(); b.terminate(); pair.stop(); settings.removePersistentDomain(forName: domain) }
@@ -152,7 +153,7 @@ import Testing
         try await eventually { a.tick(); b.tick(); return b.nits == 222 }
         #expect(a.direction == .source && b.direction == .receiver)
         #expect(a.panels.isEmpty)
-        attached = lights.screens
+        attached.withLock { $0 = lights.screens }
         a.displaysChanged()
         try await eventually { a.panels.compactMap(\.current) == [89, 178] }
         level.withLock { $0 = 211.1059 }

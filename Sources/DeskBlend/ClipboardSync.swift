@@ -35,7 +35,7 @@ final class ClipboardSync {
     @ObservationIgnored private var sending: Task<Void, Never>?
     @ObservationIgnored private var loading: Task<Void, Never>?
     @ObservationIgnored private var sentFiles: UUID?
-    @ObservationIgnored private var staged: URL?
+    @ObservationIgnored private var staged: TransferDirectory?
     @ObservationIgnored private var lastReceipt: TimeInterval = 0
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
@@ -74,6 +74,8 @@ final class ClipboardSync {
 
     func poll() {
         guard link.effective.clipboard, let previous = observed else { return }
+        let metrics = link.activeMetrics, start = now
+        defer { metrics?.record(.clipboard, from: start, to: now) }
         if let incoming, incoming.files == nil && now - lastReceipt > 30 {
             discardIncoming()
             message = TransferError.interrupted.localizedDescription
@@ -109,27 +111,29 @@ final class ClipboardSync {
                 return
             }
             sentFiles = offer.id
-            send(formats: [], data: Data(), files: offer)
+            send(formats: [], parts: [], files: offer)
             return
         }
         guard items.count == 1, let item = items.first else { return }
         var formats: [ClipFormat] = []
-        var data = Data()
+        var parts: [Data] = []
+        var total = 0
         var gotImage = false
         for kind in Self.allowed where item.types.contains(kind) {
             if gotImage && Self.images.contains(kind) { continue }
             guard let bytes = item.data(forType: kind), !bytes.isEmpty else { continue }
-            guard bytes.count <= Self.limit - data.count else {
+            guard bytes.count <= Self.limit - total else {
                 if formats.isEmpty { message = "剪贴板内容超过 64 MB" }
                 continue
             }
             if kind == .URL, !Self.webOrCustomURL(bytes) { continue }
             formats.append(.init(type: kind.rawValue, count: bytes.count))
-            data.append(bytes)
+            parts.append(bytes)
+            total += bytes.count
             if Self.images.contains(kind) { gotImage = true }
         }
         guard !formats.isEmpty, board.changeCount == count else { return }
-        send(formats: formats, data: data, files: nil)
+        send(formats: formats, parts: parts, files: nil)
     }
 
     private static func webOrCustomURL(_ bytes: Data) -> Bool {
@@ -137,7 +141,7 @@ final class ClipboardSync {
               url.scheme != nil else { return false }
         return !url.isFileURL
     }
-    private func send(formats: [ClipFormat], data: Data, files: FileOffer?) {
+    private func send(formats: [ClipFormat], parts: [Data], files: FileOffer?) {
         // Only shared changes advance this clock. The peer cannot observe a
         // private or unsupported copy and would otherwise lose its next update.
         revision += 1
@@ -150,19 +154,34 @@ final class ClipboardSync {
             do {
                 try await self.link.send(.clipboard(header))
                 guard header.files == nil else { return }
-                var hash = SHA256()
-                for offset in stride(from: 0, to: data.count, by: SharePacket.chunkSize) {
-                    try Task.checkCancellation()
-                    let chunk = data.subdata(in: offset..<min(offset + SharePacket.chunkSize, data.count))
-                    hash.update(data: chunk)
-                    try await self.link.send(.bytes(header.id, chunk))
-                }
+                let digest = try await self.sendContents(parts, id: header.id)
                 try Task.checkCancellation()
-                try await self.link.send(.finish(header.id, Data(hash.finalize())))
+                try await self.link.send(.finish(header.id, digest))
             } catch {
                 if !Task.isCancelled { self.message = "剪贴板发送失败" }
             }
         }
+    }
+
+    // Pasteboard access stays on MainActor. Stream the immutable formats in
+    // header order without concatenating a second, potentially 64 MB buffer.
+    @concurrent private func sendContents(_ parts: [Data], id: UUID) async throws -> Data {
+        var hash = SHA256()
+        for data in parts {
+            for offset in stride(from: data.startIndex, to: data.endIndex, by: SharePacket.chunkSize) {
+                try Task.checkCancellation()
+                let chunk = data.subdata(in: offset..<min(offset + SharePacket.chunkSize, data.endIndex))
+                hash.update(data: chunk)
+                try await sendChunk(chunk, id: id)
+            }
+        }
+        return Data(hash.finalize())
+    }
+
+    private func sendChunk(_ chunk: Data, id: UUID) async throws {
+        // A reset or newer copy may have won while the chunk was prepared.
+        try Task.checkCancellation()
+        try await link.send(.bytes(id, chunk))
     }
 
     /// Return false for packets belonging to file jobs. An incoming snapshot
@@ -205,7 +224,8 @@ final class ClipboardSync {
             var position = 0
             let item = NSPasteboardItem()
             for format in header.formats {
-                let value = incomingBytes.subdata(in: position..<(position + format.count))
+                let value = format.count == incomingBytes.count ? incomingBytes :
+                    incomingBytes.subdata(in: position..<(position + format.count))
                 let type = Kind(format.type)
                 if type == .URL, !Self.webOrCustomURL(value) { return true }
                 guard item.setData(value, forType: type) else { return true }
@@ -220,10 +240,8 @@ final class ClipboardSync {
     private func loadFiles(_ offer: FileOffer, id: UUID) {
         loading = Task { [weak self] in
             guard let self, self.incoming?.id == id, !Task.isCancelled else { return }
-            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("DeskBlend-\(UUID())", isDirectory: true)
-            var created = false, keep = false
+            var keep = false
             defer {
-                if created && !keep { self.clean(folder) }
                 if self.incoming?.id == id {
                     if !keep { self.files.cancel(offer.id) }
                     self.loading = nil
@@ -231,26 +249,27 @@ final class ClipboardSync {
                 }
             }
             do {
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
-                                                        attributes: [.posixPermissions: 0o700])
-                created = true
+                let parent = try TransferDirectory(opening: FileManager.default.temporaryDirectory)
+                let folder = try TransferDirectory(creating: "DeskBlend-\(UUID())", in: parent)
+                defer { if !keep { self.clean(folder) } }
                 var items: [NSPasteboardItem] = []
                 for (index, label) in offer.items.enumerated() {
                     guard self.incoming?.id == id, self.observed == self.board.changeCount else { return }
                     let url = try await self.files.fetch(offer, index: index,
-                                                         destination: folder.appendingPathComponent(label.name))
+                                                         destination: folder.url.appendingPathComponent(label.name), in: folder)
                     let item = NSPasteboardItem()
                     guard item.setString(url.absoluteString, forType: .fileURL) else { throw TransferError.disk }
                     items.append(item)
                 }
                 guard self.incoming?.id == id, !Task.isCancelled else { return }
+                guard folder.isCurrent else { throw TransferError.disk }
                 keep = self.write(items, staged: folder)
             } catch {
                 if !Task.isCancelled { self.message = (error as? TransferError ?? .disk).localizedDescription }
             }
         }
     }
-    @discardableResult private func write(_ items: [NSPasteboardItem], staged: URL?) -> Bool {
+    @discardableResult private func write(_ items: [NSPasteboardItem], staged: TransferDirectory?) -> Bool {
         guard link.effective.clipboard, observed == board.changeCount else { return false }
         for item in items { item.setString(winner, forType: Self.origin) }
         board.prepareForNewContents(with: .currentHostOnly)
@@ -277,7 +296,7 @@ final class ClipboardSync {
     private func removeStaging() {
         if let staged { clean(staged); self.staged = nil }
     }
-    private func clean(_ url: URL) {
-        files.cleanup.schedule { try? FileManager.default.removeItem(at: url) }
+    private func clean(_ folder: TransferDirectory) {
+        files.cleanup.schedule { folder.removeBatch() }
     }
 }

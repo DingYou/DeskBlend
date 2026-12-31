@@ -7,10 +7,7 @@ private final class PointerPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 
     init() {
-        let point = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { $0.frame.contains(point) } ?? NSScreen.main
-        let area = screen?.visibleFrame ?? CGRect(origin: point, size: .zero)
-        let rect = CGRect(x: area.midX, y: area.midY, width: 1, height: 1)
+        let rect = CGRect(x: 0, y: 0, width: 1, height: 1)
         super.init(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
@@ -22,6 +19,15 @@ private final class PointerPanel: NSPanel {
         ignoresMouseEvents = true
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .transient, .ignoresCycle]
+    }
+
+    func present() {
+        let point = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first { $0.frame.contains(point) } ?? NSScreen.main
+        let area = screen?.visibleFrame ?? CGRect(origin: point, size: .zero)
+        let target = CGPoint(x: area.midX, y: area.midY)
+        if frame.origin != target { setFrameOrigin(target) }
+        makeKeyAndOrderFront(nil)
     }
 }
 
@@ -35,6 +41,7 @@ final class WindowPresence: NSObject {
     private var open = Set<ObjectIdentifier>()
     private weak var main: NSWindow?
     private var pointerPanel: PointerPanel?
+    private var activatingPointer = false
     private var settingsReturn: SettingsReturn?
     private var policy: NSApplication.ActivationPolicy?
     private let setPolicy: (NSApplication.ActivationPolicy) -> Bool
@@ -62,9 +69,14 @@ final class WindowPresence: NSObject {
         !active && !minimized && (visible || hidden)
     }
 
+    func preparePointerPanel() {
+        if pointerPanel == nil { pointerPanel = PointerPanel() }
+    }
+
     func beginPointerActivation(active: Bool = NSApp.isActive, hidden: Bool = NSApp.isHidden,
                                 usingPrompt: Bool = false) {
-        guard !active, pointerPanel == nil else { return }
+        guard !active, !activatingPointer else { return }
+        activatingPointer = true
         // Reordering a window on an inactive Space can make Dock switch to it.
         if case .onSpaceReturn(let wasHidden) = settingsReturn {
             settingsReturn = .onRelease(wasHidden: wasHidden)
@@ -75,15 +87,13 @@ final class WindowPresence: NSObject {
         }
         // The restricted prompt supplies its own key window and first responder.
         guard !usingPrompt else { return }
-        let panel = PointerPanel()
-        pointerPanel = panel
-        panel.makeKeyAndOrderFront(nil)
+        preparePointerPanel()
+        pointerPanel?.present()
     }
 
     func endPointerActivation() {
-        let panel = pointerPanel
-        pointerPanel = nil
-        panel?.close()
+        activatingPointer = false
+        if pointerPanel?.isVisible == true { pointerPanel?.orderOut(nil) }
         guard case .onRelease(let hidden) = settingsReturn else { return }
         settingsReturn = .onSpaceReturn(wasHidden: hidden)
         spaceChanged()

@@ -5,6 +5,30 @@ import Testing
 @testable import DeskBlend
 
 @Suite @MainActor struct ClipboardTests {
+    @Test func backgroundChunksPreserveFormatBoundariesAndYieldToANewerCopy() async throws {
+        let f = try SharingPair()
+        defer { f.stop() }
+        try await f.start(files: false)
+        let item = NSPasteboardItem()
+        let text = String(repeating: "x", count: SharePacket.chunkSize + 31)
+        let png = Data(repeating: 0x77, count: 3 * SharePacket.chunkSize + 5)
+        item.setString(text, forType: .string)
+        item.setData(png, forType: .png)
+        f.left.clearContents()
+        #expect(f.left.writeObjects([item]))
+        f.a.tick()
+        try await eventually { f.right.data(forType: .png) == png }
+        #expect(f.right.string(forType: .string) == text)
+        f.left.clearContents()
+        f.left.setData(Data(repeating: 0x44, count: 4 * 1024 * 1024), forType: .tiff)
+        f.a.tick()
+        f.left.clearContents()
+        f.left.setString("最新", forType: .string)
+        f.a.tick()
+        try await eventually { f.right.string(forType: .string) == "最新" && !f.a.clipboard.transferring }
+        #expect(f.right.data(forType: .tiff) == nil)
+    }
+
     @Test func twoWayAndDoesNotEchoOrCopyHistory() async throws {
         let f = try SharingPair()
         defer { f.stop() }
@@ -195,6 +219,48 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: copy.path))
         #expect(f.right.types?.contains(.fileURL) != true)
         #expect(try Data(contentsOf: source) == Data([5, 6]))
+    }
+
+    @Test func closingSessionSkipsFilesSwappedIntoTheClipboardFolder() async throws {
+        let f = try SharingPair()
+        defer { f.stop() }
+        try await f.start()
+        let source = f.scratch.url("copy")
+        try Data([7]).write(to: source)
+        f.left.clearContents()
+        try #require(f.left.writeObjects([source as NSURL]))
+        f.a.tick()
+        try await eventually { f.right.types?.contains(.fileURL) == true }
+        let copy = try #require(SelectedFiles.read(f.right)?.urls.first)
+        let folder = copy.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.moveItem(at: copy, to: f.scratch.url("original"))
+        try Data([9]).write(to: copy)
+        f.b.set(.off)
+        await f.b.files.cleanup.drain()
+        #expect(try Data(contentsOf: copy) == Data([9]))
+    }
+
+    @Test func closingSessionLeavesAReplacementFolderAlone() async throws {
+        let f = try SharingPair()
+        defer { f.stop() }
+        try await f.start()
+        let source = f.scratch.url("copy")
+        try Data([7]).write(to: source)
+        f.left.clearContents()
+        try #require(f.left.writeObjects([source as NSURL]))
+        f.a.tick()
+        try await eventually { f.right.types?.contains(.fileURL) == true }
+        let copy = try #require(SelectedFiles.read(f.right)?.urls.first)
+        let folder = copy.deletingLastPathComponent()
+        try FileManager.default.moveItem(at: folder, to: f.scratch.url("moved"))
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try Data([9]).write(to: copy)
+        f.b.set(.off)
+        await f.b.files.cleanup.drain()
+        #expect(try Data(contentsOf: copy) == Data([9]))
+        #expect(f.right.types?.contains(.fileURL) != true)
     }
 
     @Test func emptyDeclarationCanBeFilledOnNextPoll() async throws {

@@ -50,6 +50,39 @@ import Testing
     }
 }
 
+/// Substitute the foreground panel only. Use the real pad, control and TLS exchange.
+@MainActor private final class TestLockPanel: LoginWindowPresenting {
+    let access: AccessCenter
+    let pad = LoginPad(frame: .zero)
+    private(set) var isPresented = false
+
+    init(_ access: AccessCenter) {
+        self.access = access
+        pad.access = access
+        access.inForeground = { [weak self] in self?.isPresented == true }
+        access.control.ended = { [weak self] in self?.isPresented = false }
+    }
+
+    func showEdge(peer: TrustedPeer, pointer: LockPointer) {
+        guard access.edgeOffer != nil, peer.pin == access.links.online?.pin else { return }
+        isPresented = true
+        pad.pointer = pointer
+        access.control.begin(now: access.now)
+    }
+
+    func stopEdge() {
+        if isPresented { access.control.cancel(.focus) }
+    }
+
+    func show(peer: TrustedPeer) { Issue.record("Unexpected manual window") }
+
+    func move(_ app: AppModel, toward seam: Segment, inset: CGFloat, keysUp: Bool = true) {
+        let side = seam.edge.side
+        let point = side.point(axis: seam.boundary - side.sign * inset, along: (seam.low + seam.high) / 2)
+        app.trackEdge(app.now, sample: { (point, 42, 0) }, keysUp: { keysUp })
+    }
+}
+
 @Suite @MainActor struct LockSharingTests {
     @Test(arguments: [false, true])
     func lockShortcutUsesTheOriginatingMacEvenWhileDriving(lockBoth: Bool) async throws {
@@ -117,6 +150,69 @@ import Testing
         try await eventually { left.keyboard.frames.count == 2 }
     }
 
+    @Test func slideBackWithoutUnlockingStopsInputAndAllowsANewApproach() async throws {
+        let pair = try PairFixture(), left = Desktop(), right = Desktop()
+        defer { pair.stop(); left.cleanUp(); right.cleanUp() }
+        let a = try left.app(pair.a), b = try right.app(pair.b)
+        defer { a.terminate(); b.terminate() }
+        a.desk.updateScreens(SessionFixture.desk.local)
+        b.desk.updateScreens(SessionFixture.desk.remote)
+        pair.a.nextLoopbackLabel = Route(kind: .usb, name: "en3")
+        pair.b.nextLoopbackLabel = Route(kind: .usb, name: "en4")
+        try await pair.connect()
+        try await pair.pair()
+        b.access.canPost = { true }
+        b.access.receiver.beginMonitoring = { true }
+        b.access.receiver.localActivity = { false }
+        var posted: [LoginAction] = []
+        b.access.receiver.post = { posted.append($0); return true }
+        try #require(b.access.setLockGrant(true))
+        a.setSharing(true)
+        b.setSharing(true)
+        try await eventually { a.desk.session.enabled && b.desk.session.enabled && a.desk.layout != nil }
+        let panel = TestLockPanel(a.access)
+        a.controller = panel
+        let seam = try #require(a.desk.layout?.enabledSegments.first)
+        let side = seam.edge.side
+        right.console = .locked
+        b.updateConsole()
+        try await eventually { a.access.edgeOffer != nil }
+        panel.move(a, toward: seam, inset: 30)
+        panel.move(a, toward: seam, inset: 1)
+        try await eventually { a.access.control.active && b.access.receiver.active }
+        let pad = panel.pad
+        pad.frame = CGRect(x: 0, y: 0, width: 380, height: 68)
+        pad.refreshPointer()
+        try pad.pressForTest(48)
+        try await eventually { posted.count == 2 }
+        let delta = side.point(axis: -40 * side.sign, along: 0)
+        let motion = try #require(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                                          mouseCursorPosition: .zero, mouseButton: .left))
+        motion.setDoubleValueField(.mouseEventDeltaX, value: delta.x)
+        motion.setDoubleValueField(.mouseEventDeltaY, value: delta.y)
+        pad.mouseMoved(with: try #require(NSEvent(cgEvent: motion)))
+        try #require(!panel.isPresented && !a.access.control.engaged)
+        let target = try #require(pad.pointer?.returnTarget)
+        #expect(side.axis(target) == seam.boundary - 4 * side.sign)
+        try pad.pressForTest(36)
+        try await eventually { !b.access.receiver.active && a.access.edgeOffer != nil }
+        #expect(posted.count == 2 && !a.sharing && b.access.state == .locked)
+        panel.move(a, toward: seam, inset: 1)
+        #expect(!panel.isPresented)
+        panel.move(a, toward: seam, inset: 30)
+        panel.move(a, toward: seam, inset: 1)
+        try await eventually { a.access.control.active }
+        #expect(pad.pointer?.returnTarget == nil)
+        try pad.pressForTest(53)
+        try await eventually { !panel.isPresented && !b.access.receiver.active }
+        #expect(posted.count == 2 && b.access.state == .locked)
+        right.console = .desktop
+        b.updateConsole()
+        try await eventually { a.desk.peerReady }
+        a.refreshPermissions()
+        #expect(a.sharing && a.desk.session.role == .local)
+    }
+
     @Test(arguments: [true, false]) func edgeSubmitWaitsForDesktopAndRespectsCancellation(_ cancel: Bool) async throws {
         let pair = try PairFixture(), left = Desktop(), right = Desktop()
         defer { pair.stop(); left.cleanUp(); right.cleanUp() }
@@ -124,6 +220,8 @@ import Testing
         defer { a.terminate(); b.terminate() }
         a.desk.updateScreens(SessionFixture.desk.local)
         b.desk.updateScreens(SessionFixture.desk.remote)
+        pair.a.nextLoopbackLabel = Route(kind: .usb, name: "en3")
+        pair.b.nextLoopbackLabel = Route(kind: .usb, name: "en4")
         try await pair.connect()
         try await pair.pair()
         b.access.canPost = { true }
@@ -132,7 +230,7 @@ import Testing
         b.access.receiver.localActivity = { false }
         b.access.receiver.post = { posted.append($0); return true }
         try #require(b.access.setLockGrant(true))
-        a.setEdgeLock(true)
+        #expect(a.access.edgeLockMode == .direct)
         a.colorSync.set(.init(enabled: true, role: .source))
         b.colorSync.set(.init(enabled: true, role: .receiver))
         a.brightnessSync.set(.init(enabled: true, role: .source))
@@ -152,23 +250,32 @@ import Testing
         try await eventually { a.access.control.offer?.surface == .locked }
         try await eventually { a.colorSync.direction == nil && a.brightnessSync.direction == nil }
         #expect(!b.brightnessSync.running && !b.colorSync.running)
-        let layout = try #require(a.desk.layout)
-        let segment = try #require(layout.segments.first)
-        let edge = segment.edge.side
-        let point = edge.point(axis: segment.boundary - edge.sign, along: (segment.low + segment.high) / 2)
-        let hit = try #require(layout.crossing(point: point, movement: edge.point(axis: edge.sign, along: 0)))
-        let pointer = try #require(LockPointer(entry: hit, layout: layout))
-        try #require(a.prepareController() != nil)
-        a.access.inForeground = { true }
+        let segment = try #require(a.desk.layout?.enabledSegments.first)
+        let panel = TestLockPanel(a.access)
+        a.controller = panel
+        panel.move(a, toward: segment, inset: 30)
+        panel.move(a, toward: segment, inset: 1, keysUp: false)
+        #expect(!panel.isPresented && a.sharing)
+        panel.move(a, toward: segment, inset: 30)
+        panel.move(a, toward: segment, inset: 1)
         let control = a.access.control
-        control.begin(now: a.now)
+        let pad = panel.pad
+        let pointer = try #require(pad.pointer)
         try await eventually { control.active }
-        pointer.key(.key(48, 0), control: control, now: a.now)
-        pointer.move(.zero, click: true, control: control, now: a.now)
-        pointer.key(.key(36, 0), control: control, now: a.now)
-        pointer.key(.key(48, 0), control: control, now: a.now)
-        try await eventually { posted.count == 2 && !b.access.receiver.active }
-        #expect(posted.last == .key(36, 0) && !control.engaged)
+        // The panel enables Secure Event Input itself. A periodic permission
+        // check while normal sharing is paused must not tear down the panel.
+        left.grants.secure = true
+        a.refreshPermissions()
+        try #require(panel.isPresented && control.active && !a.sharing && !left.tap.isEnabled)
+        pad.refreshPointer()
+        try pad.pressForTest(48)
+        try pad.pressForTest(36)
+        try pad.pressForTest(48)
+        try await eventually { !b.access.receiver.active }
+        let expected: [LoginAction] = [.pointer(pointer.point.x, pointer.point.y, click: false),
+                                       .key(48, 0), .key(36, 0)]
+        #expect(posted == expected && !control.engaged)
+        left.grants.secure = false
         if cancel { a.setSharing(false) }
         a.refreshPermissions()
         #expect(!a.sharing)
@@ -176,11 +283,69 @@ import Testing
         b.updateConsole()
         try await eventually { a.desk.peerReady }
         a.refreshPermissions()
-        #expect(a.sharing != cancel && a.desk.session.role == .local && posted.count == 2)
+        #expect(a.sharing != cancel && a.desk.session.role == .local && posted == expected)
         try await eventually { displaysReady() }
         a.stopAllSharing()
         #expect(!a.access.edgeLockEnabled && !a.brightnessSync.options.enabled && !a.colorSync.options.enabled)
         #expect(b.access.lockEnabled)
+    }
+
+    @Test func unlockingHereKeepsTheSeamButWiFiFallbackEndsControl() async throws {
+        let pair = try PairFixture(), left = Desktop(), right = Desktop()
+        defer { pair.stop(); left.cleanUp(); right.cleanUp() }
+        let a = try left.app(pair.a), b = try right.app(pair.b)
+        defer { a.terminate(); b.terminate() }
+        let panel = TestLockPanel(a.access)
+        a.controller = panel
+        a.desk.updateScreens(SessionFixture.desk.local)
+        b.desk.updateScreens(SessionFixture.desk.remote)
+        pair.a.nextLoopbackLabel = Route(kind: .thunderbolt, name: "bridge0")
+        pair.b.nextLoopbackLabel = Route(kind: .thunderbolt, name: "bridge1")
+        try await pair.connect()
+        try await pair.pair()
+        b.access.canPost = { true }
+        b.access.receiver.beginMonitoring = { true }
+        b.access.receiver.localActivity = { false }
+        b.access.receiver.post = { _ in Issue.record("Unexpected input"); return false }
+        try #require(b.access.setLockGrant(true))
+        try await eventually { a.desk.layout != nil }
+        let segment = try #require(a.desk.layout?.enabledSegments.first)
+        panel.move(a, toward: segment, inset: 30)
+        right.console = .locked
+        b.updateConsole()
+        try await eventually { a.access.edgeOffer != nil }
+        left.console = .locked
+        a.updateConsole()
+        panel.move(a, toward: segment, inset: 1)
+        #expect(!panel.isPresented)
+        left.console = .desktop
+        a.updateConsole()
+        try await eventually { a.access.edgeOffer != nil }
+        panel.move(a, toward: segment, inset: 1)
+        #expect(!panel.isPresented)
+        panel.move(a, toward: segment, inset: 30)
+        panel.move(a, toward: segment, inset: 1)
+        try #require(panel.isPresented)
+        try await eventually { a.access.control.active }
+        pair.a.disconnectCurrent()
+        try await eventually { !panel.isPresented && !a.access.control.engaged && pair.b.online == nil }
+        pair.a.nextLoopbackLabel = Route(kind: .wifi, name: "en0")
+        pair.b.nextLoopbackLabel = Route(kind: .ethernet, name: "en5")
+        try await pair.connect()
+        try await eventually { a.access.control.offer?.surface == .locked }
+        panel.move(a, toward: segment, inset: 30)
+        panel.move(a, toward: segment, inset: 1)
+        #expect(!panel.isPresented && !a.access.control.engaged && a.access.edgeOffer == nil)
+        #expect(a.prepareController() != nil)
+        a.setEdgeLock(.all)
+        panel.move(a, toward: segment, inset: 1)
+        #expect(!panel.isPresented)
+        panel.move(a, toward: segment, inset: 30)
+        panel.move(a, toward: segment, inset: 1)
+        try await eventually { a.access.control.active }
+        try panel.pad.pressForTest(53)
+        #expect(!panel.isPresented && !a.access.control.engaged)
+        try await eventually { !b.access.receiver.active }
     }
 
     enum ManagementEnd: CaseIterable {

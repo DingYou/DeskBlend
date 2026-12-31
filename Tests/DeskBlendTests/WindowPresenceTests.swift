@@ -9,6 +9,26 @@ private final class SettingsWindow: NSWindow {
 }
 
 @Suite @MainActor struct WindowPresenceTests {
+    @Test func activationPanelIsReusedAndRepositionedAfterRelease() throws {
+        let presence = WindowPresence { _ in true }
+        _ = NSApplication.shared
+        defer { presence.endPointerActivation() }
+        let before = NSApp.windows
+        presence.preparePointerPanel()
+        presence.preparePointerPanel()
+        let prepared = NSApp.windows.filter { !before.contains($0) && $0 is NSPanel }
+        #expect(prepared.count == 1 && prepared.first?.isVisible == false)
+        presence.beginPointerActivation(active: false, hidden: false)
+        let panel = try #require(NSApp.windows.first { !before.contains($0) && $0 is NSPanel && $0.isVisible })
+        #expect(panel === prepared.first)
+        let expected = panel.frame
+        presence.endPointerActivation()
+        #expect(!panel.isVisible)
+        panel.setFrameOrigin(.init(x: expected.minX + 50, y: expected.minY + 50))
+        presence.beginPointerActivation(active: false, hidden: false)
+        #expect(panel.isVisible && panel.frame == expected)
+    }
+
     @Test func settingsOnAnotherSpaceStayOrderedThereDuringHandoff() {
         let presence = WindowPresence { _ in true }
         let main = window()
@@ -173,8 +193,7 @@ private final class SettingsWindow: NSWindow {
         var policies: [NSApplication.ActivationPolicy] = []
         let presence = WindowPresence { policies.append($0); return true }
         let main = window(), login = window()
-        let panel = DragEdge.makePanel(frame: .init(x: 0, y: 0, width: 5, height: 100))
-        defer { panel.close() }
+        presence.preparePointerPanel()
         presence.willShow(main)
         presence.willShow(login)
         (mainFirst ? main : login).close()

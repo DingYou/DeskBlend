@@ -3,8 +3,8 @@ import Foundation
 import LoginKit
 
 /// One local channel for a single administrator-approved operation. The path is
-/// derived from a canonical UUID. Only two fixed question/answer bytes cross it
-/// in each direction. Authentication uses kernel peer credentials and code, not the name.
+/// derived from a canonical UUID. Each step exchanges one byte in each direction.
+/// Authentication uses kernel peer credentials and code, not the name.
 final class UpgradeSocket: Sendable {
     private let fd: Int32
     private let directory: String?
@@ -130,6 +130,24 @@ final class UpgradeSocket: Sendable {
         guard Darwin.read(fd, &byte, 1) == 1 else { throw UpgradeFailure(.handoff) }
         return byte
     }
+
+    func respondToSteps(upgrading: Bool, verify: () throws -> Void,
+                        respond: @MainActor @Sendable (UpgradeStep) async -> UpgradeResponse) async throws {
+        let steps: [UpgradeStep] = upgrading ? [.prepare, .retire, .readBack] : [.prepare, .retire]
+        for step in steps {
+            try verify()
+            guard try readByte() == step.rawValue, !Task.isCancelled else { throw UpgradeFailure(.handoff) }
+            let reply = await respond(step)
+            if step == .retire && upgrading && reply == .cleared {
+                // Do not wait for the helper to close while it still needs
+                // the controller to check the new daemon.
+                try send(reply.rawValue)
+            } else {
+                try sendReply(reply)
+                if reply != .ready { return }
+            }
+        }
+    }
 }
 
 extension UpgradeTransaction {
@@ -153,22 +171,15 @@ package struct UpgradeListener: Sendable {
     private let listener: UpgradeSocket
     package init(id: UUID) throws { listener = try UpgradeSocket.listen(id: id) }
 
-    @concurrent package func run(identity: PersonalIdentity,
+    @concurrent package func run(identity: PersonalIdentity, upgrading: Bool,
                                  respond: @MainActor @Sendable (UpgradeStep) async -> UpgradeResponse) async throws {
         while !Task.isCancelled {
             guard let client = try listener.acceptClient() else {
                 try await Task.sleep(for: .milliseconds(40))
                 continue
             }
-            for step in [UpgradeStep.prepare, .retire] {
-                try client.verifyInstaller(identity)
-                guard try client.readByte() == step.rawValue, !Task.isCancelled else {
-                    throw UpgradeFailure(.handoff)
-                }
-                let reply = await respond(step)
-                try client.sendReply(reply)
-                if reply != .ready { return }
-            }
+            try await client.respondToSteps(upgrading: upgrading, verify: { try client.verifyInstaller(identity) },
+                                            respond: respond)
             return
         }
     }

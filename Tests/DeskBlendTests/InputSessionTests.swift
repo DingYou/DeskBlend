@@ -8,6 +8,7 @@ final class TestDevice: InputDevice, KeyboardDevice {
     var frames: [InputFrame] = []
     var receive: ((InputFrame) -> Bool)?
     var parked = false
+    var pointerFocus: PointerFocus = .current
     var waitingForActivation = false
     var restores = 0
     var canHoldPointer = true
@@ -238,6 +239,18 @@ final class SessionFixture {
         #expect(f.da.frames.isEmpty)
     }
 
+    @Test func legacyStopWithoutReasonStillDecodesAsUnknown() throws {
+        enum LegacyCommand: Codable, Equatable {
+            case stop(UUID, CGPoint?)
+        }
+        let id = UUID()
+        let legacy = Data("{\"stop\":{\"_0\":\"\(id)\",\"_1\":null}}".utf8)
+        let command = try JSONDecoder().decode(InputCommand.self, from: legacy)
+        #expect(command == .stop(id, nil))
+        let modern = try JSONEncoder().encode(InputCommand.stop(id, nil, reason: ControlEnd.focus.wireValue))
+        #expect(try JSONDecoder().decode(LegacyCommand.self, from: modern) == .stop(id, nil))
+    }
+
     @Test func onlyControlCommandQStopsDrivingAndReleasesForwardedModifiers() {
         let f = SessionFixture()
         f.a.lockAllMacs = true
@@ -302,7 +315,7 @@ final class SessionFixture {
         _ = f.a.local(right, at: .init(x: 1199, y: 119), now: f.t)
         #expect(f.a.role == .local && f.fromA.isEmpty)
         _ = f.a.local(right, at: point, now: f.t)
-        guard case .request(_, let entry, _) = try #require(f.fromA.first) else {
+        guard case .request(_, let entry) = try #require(f.fromA.first) else {
             Issue.record("Expected a request across the new seam")
             return
         }
@@ -312,6 +325,29 @@ final class SessionFixture {
         f.t += 0.5
         _ = f.a.local(right, at: point, now: f.t)
         #expect(!f.a.enabled && f.a.role == .local && f.fromA.isEmpty)
+    }
+
+    @Test func heldButtonKeepsDragOnItsOriginalDeskUntilRelease() {
+        let f = SessionFixture()
+        let edge = CGPoint(x: 1199, y: 400)
+        let outward = InputFrame(.move(delta: .init(x: 24, y: 0), drag: 0, pressure: 1))
+        #expect(!f.a.local(down, at: edge, now: f.t))
+        #expect(!f.a.local(outward, at: edge, now: f.t))
+        #expect(f.a.role == .local && f.fromA.isEmpty)
+        #expect(!f.a.local(up, at: edge, now: f.t))
+        _ = f.a.local(right, at: edge, now: f.t)
+        f.deliver()
+        #expect(f.a.role == .driving && f.b.role == .receiving)
+
+        f.t += 0.5
+        let inward = InputFrame(.move(delta: .init(x: -24, y: 0), drag: 0, pressure: 1))
+        f.send(down)
+        f.send(inward)
+        #expect(f.b.role == .receiving && f.db.frames.last == inward)
+        f.send(up)
+        #expect(f.db.frames.last == up)
+        f.send(left)
+        #expect(f.a.role == .local && f.b.role == .local)
     }
 
     @Test func dragOrGestureDoesNotSplitAcrossDesks() {
@@ -480,6 +516,7 @@ final class SessionFixture {
         let trace = try #require(f.a.lastTimeout)
         #expect(trace.marks[.accepted] == 130 && trace.queueMS == 820)
         #expect(trace.lateMS == 850 && trace.marks[.held] == nil)
+        #expect(f.a.history.first?.reason == .acceptanceTimeout && f.a.history.first?.queueMS == 820)
         #expect(f.a.role == .local && !f.da.parked)
     }
 
@@ -621,6 +658,12 @@ final class SessionFixture {
         let expected = InputFrame(.move(delta: CGPoint(x: 24, y: 0), drag: nil, pressure: 0))
         #expect(a.combined(with: b) == .input(.event(id, 2, expected)))
         #expect(a.combined(with: .input(.event(id, 2, down))) == nil)
+        #expect(a.combined(with: .input(.event(id, 2, left))) == nil)
+        #expect(a.combined(with: .input(.event(id, 1, right))) == nil)
+        #expect(a.combined(with: .input(.event(id, 2, InputFrame(right.action, flags: 0x20000)))) == nil)
+        #expect(a.combined(with: .input(.pulse(id))) == nil)
+        let invalid = InputFrame(.move(delta: .init(x: 32769, y: 0), drag: nil, pressure: 0))
+        #expect(Packet.input(.event(id, 1, invalid)).combined(with: .input(.event(id, 2, left))) == nil)
         #expect(a.combined(with: .input(.event(UUID(), 2, right))) == nil)
         #expect(a.combined(with: .ping(1)) == nil)
     }

@@ -36,6 +36,21 @@ private final class TestListener: NSObject, NSXPCListenerDelegate {
     private let agent = LoginCaller.loginAgent
     private let pin = String(repeating: "a", count: 64)
 
+    @Test func aKeychainReadFailureDoesNotMasqueradeAsADisconnectOrEraseAGrant() throws {
+        struct Inaccessible: LoginRecordStore {
+            func read() throws -> LoginMaterial? { throw IdentityError.keychain(errSecInteractionNotAllowed) }
+            func write(_ value: LoginMaterial?) throws { Issue.record("Must never mutate an unreadable grant") }
+        }
+        let broker = LoginAuthority(store: Inaccessible())
+        for request: LoginRequest in [.status, .revoke] {
+            let reply = broker.handle(request, from: admin)
+            #expect(reply == .keychain(errSecInteractionNotAllowed))
+            #expect(LoginRPC.decodeReply(try JSONEncoder().encode(reply)) == reply)
+        }
+        #expect(broker.handle(.revoke, from: .rejected) == .denied)
+        #expect(broker.handle(.checkout, from: agent) == .unavailable)
+    }
+
     @Test func recentDiagnosticIsBoundToOneGrantAndNeverContainsInput() throws {
         let store = ScratchLoginStore()
         let broker = LoginAuthority(store: store)

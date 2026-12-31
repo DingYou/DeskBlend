@@ -43,7 +43,9 @@ info="$contents/Info.plist"
 for key in CFBundleIdentifier CFBundleExecutable CFBundleVersion CFBundleShortVersionString LSMinimumSystemVersion; do
     [[ $(read_plist "$info" "$key") == "$(read_plist Resources/Info.plist "$key")" ]] || fail "Mismatched $key."
 done
-[[ $(read_plist "$info" DeskBlendControllerSigner) == "$pin" ]] || fail "Unexpected controller certificate."
+for component in Controller Daemon Agent Setup; do
+    [[ $(read_plist "$info" "DeskBlend${component}Signer") == "$pin" ]] || fail "Unexpected $component certificate."
+done
 # The installation helper pins the same certificate in its Mach-O payload.
 read -r size offset < <(xcrun otool -l "$helper" | awk '
     $1=="sectname" { payload=($2=="__dblogin") }
@@ -53,7 +55,38 @@ read -r size offset < <(xcrun otool -l "$helper" | awk '
 (( size > 0 && size <= 32 * 1024 * 1024 )) || fail "Invalid payload size."
 /usr/bin/perl -e 'seek(STDIN, $ARGV[0], 0) or die; read(STDIN, $data, $ARGV[1]) == $ARGV[1] or die; print $data' \
     "$offset" "$((size))" < "$helper" > "$scratch/payload.plist"
-[[ $(read_plist "$scratch/payload.plist" controllerSigner) == "$pin" ]] || fail "Unexpected embedded certificate."
+payload="$scratch/payload.plist"
+[[ $(read_plist "$payload" controllerSigner) == "$pin" ]] || fail "Unexpected embedded certificate."
+daemon="$scratch/DeskBlendService"
+agent="$scratch/DeskBlendLogin.app"
+agent_contents="$agent/Contents"
+mkdir -p "$agent_contents"/{MacOS,_CodeSignature}
+extract_component() { plutil -extract "$1" raw -o - "$payload" | /usr/bin/base64 -D > "$2"; }
+extract_component service "$daemon"
+extract_component agent "$agent_contents/MacOS/DeskBlendLogin"
+extract_component metadata "$agent_contents/Info.plist"
+extract_component seal "$agent_contents/_CodeSignature/CodeResources"
+chmod 755 "$daemon" "$agent_contents/MacOS/DeskBlendLogin"
+daemon_id=local.deskblend.DeskBlend.Service
+agent_id=local.deskblend.DeskBlend.Login
+helper_id=local.deskblend.DeskBlend.Setup
+[[ $(read_plist "$agent_contents/Info.plist" CFBundleExecutable) == DeskBlendLogin ]] || fail "Unexpected login executable."
+[[ $(read_plist "$agent_contents/Info.plist" CFBundleIdentifier) == "$agent_id" ]] || fail "Unexpected login identifier."
+for key in CFBundleVersion CFBundleShortVersionString LSMinimumSystemVersion; do
+    [[ $(read_plist "$agent_contents/Info.plist" "$key") == "$(read_plist "$info" "$key")" ]] || fail "Mismatched login $key."
+done
+verify_prebuilt() {
+    local hash
+    hash=$(read_plist "$info" "DeskBlend${1}Pin")
+    [[ $hash =~ ^[0-9a-f]{40}$ ]] || fail "Invalid $1 pin."
+    if [[ -n ${4:-} ]]; then
+        [[ $hash == "$(read_plist "$payload" "$4")" ]] || fail "Mismatched embedded $1 pin."
+    fi
+    codesign --verify --strict -R="identifier \"$2\" and cdhash H\"$hash\"" "$3"
+}
+verify_prebuilt Daemon "$daemon_id" "$daemon" daemonPin
+verify_prebuilt Agent "$agent_id" "$agent" agentPin
+verify_prebuilt Setup "$helper_id" "$helper"
 
 umask 077
 [[ -n ${DESKBLEND_P12_BASE64:-} && -n ${DESKBLEND_P12_PASSWORD:-} ]] || fail "Missing signing secrets."
@@ -84,6 +117,20 @@ requirement="certificate leaf = H\"$certificate_identity\""
 identity='DeskBlend Local Code Signing'
 sign() { codesign --force --timestamp=none --keychain "$keychain" --sign "$identity" "$@"; }
 umask 022
+sign_component() {
+    local expected="identifier \"$2\" and $requirement" hash
+    sign --options runtime --identifier "$2" "$3"
+    [[ $(codesign -dr - "$3" 2>&1 | sed -n 's/^designated => //p') == "$expected" ]] || fail "Unexpected $1 requirement."
+    codesign --verify --strict -R="$expected" "$3"
+    hash=$(codesign -dvvv "$3" 2>&1 | sed -n 's/^CDHash=//p')
+    [[ $hash =~ ^[0-9a-f]{40}$ ]] || fail "Invalid $1 pin."
+    plutil -replace "DeskBlend${1}Pin" -string "$hash" "$info"
+}
+sign_component Daemon "$daemon_id" "$daemon"
+sign_component Agent "$agent_id" "$agent"
+swift Scripts/SealLoginService.swift "$helper" "$offset" "$((size))" \
+    "$daemon" "$(read_plist "$info" DeskBlendDaemonPin)" "$agent" "$(read_plist "$info" DeskBlendAgentPin)"
+sign_component Setup "$helper_id" "$helper"
 sign --options runtime --identifier local.deskblend.DeskBlend --entitlements Resources/DeskBlend.entitlements "$app"
 expected="identifier \"local.deskblend.DeskBlend\" and $requirement"
 actual=$(codesign -dr - "$app" 2>&1 | sed -n 's/^designated => //p')

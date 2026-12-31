@@ -341,6 +341,89 @@ private let nic = WakeInterface(name: "en8", card: localCard)
         #expect(a.wake.status == .waiting)
     }
 
+    @Test(arguments: [true, false])
+    @MainActor func combinedWakeWaitsForTheLastSleepReason(displayFirst: Bool) async throws {
+        let pair = try PairFixture(), desktop = Desktop()
+        defer { pair.stop(); desktop.cleanUp() }
+        let app = try desktop.app(pair.a)
+        defer { app.terminate() }
+        let wake = app.access.wake
+        wake.interfaces = { [nic] }
+        var sends: [TimeInterval] = []
+        wake.send = { [weak app] _ in sends.append(app?.now ?? 0); return true }
+        try await pair.connect()
+        try await pair.pair()
+        try #require(pair.a.updateAccess {
+            $0.remoteWake = WakeLease(cards: [remoteCard], received: Date())
+            $0.resumeWake = .all
+        })
+        pair.a.disconnectCurrent()
+        try await eventually { wake.canWake }
+        app.launch()
+        let workspace = NotificationCenter()
+        let delegate = AppDelegate(model: app)
+        delegate.observeWorkspace(workspace)
+        defer { workspace.removeObserver(delegate) }
+        workspace.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        workspace.post(name: NSWorkspace.willSleepNotification, object: nil)
+        app.desk.updateScreens(SessionFixture.desk.local)
+        let first = displayFirst ? NSWorkspace.screensDidWakeNotification : NSWorkspace.didWakeNotification
+        let last = displayFirst ? NSWorkspace.didWakeNotification : NSWorkspace.screensDidWakeNotification
+        workspace.post(name: first, object: nil)
+        workspace.post(name: first, object: nil)
+        #expect(app.desk.screens == SessionFixture.desk.local)
+        try await Task.sleep(for: .seconds(1))
+        #expect(sends.isEmpty && app.access.state == .unavailable)
+        let ready = app.now
+        workspace.post(name: last, object: nil)
+        workspace.post(name: last, object: nil)
+        try await eventually { !sends.isEmpty }
+        #expect(sends.count == 1 && sends[0] >= ready + 0.75)
+        #expect(app.desk.screens == Monitor.current())
+    }
+
+    @Test @MainActor func combinedWakeRestoresInputOnTheSameLinkOnlyAfterUnlock() async throws {
+        let pair = try PairFixture(), left = Desktop(), right = Desktop()
+        defer { pair.stop(); left.cleanUp(); right.cleanUp() }
+        let a = try left.app(pair.a), b = try right.app(pair.b)
+        defer { a.terminate(); b.terminate() }
+        try await pair.connect()
+        try await pair.pair()
+        a.setSharing(true)
+        b.setSharing(true)
+        let sender = a.desk.session, receiver = b.desk.session
+        try await eventually { sender.enabled && receiver.enabled }
+        let channel = try #require(pair.a.activeMetrics)
+        sender.takeOver(now: a.now)
+        try await eventually { sender.role == .driving && receiver.role == .receiving }
+        let down = InputFrame(.key(code: 16, action: .down, keyboard: 40, repeated: false))
+        let up = InputFrame(.key(code: 16, action: .up, keyboard: 40, repeated: false))
+        #expect(sender.local(down, at: .zero, now: a.now))
+        try await eventually { right.keyboard.frames.last == down }
+
+        let center = NotificationCenter()
+        let delegate = AppDelegate(model: b)
+        delegate.observeWorkspace(center)
+        defer { center.removeObserver(delegate) }
+        center.post(name: NSWorkspace.willSleepNotification, object: nil)
+        center.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+        try await eventually { !sender.enabled && !receiver.enabled && sender.role == .local }
+        #expect(right.keyboard.frames.last == up && !left.keyboard.parked)
+        center.post(name: NSWorkspace.didWakeNotification, object: nil)
+        #expect(b.access.state == .unavailable && !b.desk.localReady)
+        right.console = .locked
+        center.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        #expect(b.access.state == .locked && !b.desk.localReady && b.inputRequested)
+        #expect(pair.a.activeMetrics === channel)
+        right.console = .desktop
+        b.updateConsole()
+        try await eventually { sender.enabled && receiver.enabled }
+        #expect(sender.role == .local && receiver.role == .local)
+        receiver.takeOver(now: b.now)
+        try await eventually { receiver.role == .driving && sender.role == .receiving }
+        #expect(pair.a.activeMetrics === channel)
+    }
+
     @Test @MainActor func resumeWakeRequestsPeerOnceAfterCombinedWakeNotifications() async throws {
         let pair = try PairFixture(), desktop = Desktop()
         defer { pair.stop(); desktop.cleanUp() }

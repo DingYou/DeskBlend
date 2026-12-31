@@ -7,6 +7,7 @@ final class SimulatedBacklights: Sendable {
     struct State {
         var values = [1: 50, 2: 72]
         var writes: [(Int, Int)] = []
+        var opens: [Int: Int] = [:]
         var missing = Set<Int>()
         var invalid = false
         var reads = 0
@@ -20,7 +21,11 @@ final class SimulatedBacklights: Sendable {
     var access: BrightnessAccess {
         BrightnessAccess { [self] screen, _ in
             let id = Int(screen.hardware.serial)
-            guard !state.withLock({ $0.missing.contains(id) }) else { return .failure(.unavailable) }
+            let missing = state.withLock {
+                $0.opens[id, default: 0] += 1
+                return $0.missing.contains(id)
+            }
+            guard !missing else { return .failure(.unavailable) }
             return .success(BrightnessPort(path: UInt64(id), read: { [self] in
                 state.withLock {
                     $0.reads += 1
@@ -290,6 +295,22 @@ extension BrightnessOutputTests {
         #expect(driver.apply(f.screens[0], attached: f.screens, target: 222, retry: true).current == 89)
         #expect(driver.restore() == nil && f.state.withLock { $0.values[1] } == 68)
     }
+
+    @Test func transientMissingPortKeepsTheLastVerifiedLevelForManualDetectionAndRestore() {
+        let f = SimulatedBacklights()
+        var a = BrightnessDriver(access: f.access), b = BrightnessDriver(access: f.access)
+        let first = f.screens[0], second = f.screens[1]
+        _ = a.apply(first, attached: f.screens, target: 200)
+        _ = b.apply(second, attached: f.screens, target: 200)
+        f.state.withLock { $0.missing = [1, 2] }
+        #expect(a.apply(first, attached: f.screens, target: 150, refresh: true).issue == .unavailable)
+        #expect(b.apply(second, attached: f.screens, target: 150, refresh: true).issue == .unavailable)
+        f.state.withLock { $0.missing = []; $0.values[1] = 44 }
+        #expect(a.apply(first, attached: f.screens, target: 150, refresh: true).issue == .manual)
+        #expect(b.apply(second, attached: f.screens, target: 150, refresh: true).current == 120)
+        #expect(b.restore() == nil)
+        #expect(f.state.withLock { $0.values } == [1: 44, 2: 72])
+    }
 }
 
 extension BrightnessOutputTests {
@@ -440,6 +461,7 @@ extension BrightnessOutputTests {
         #expect(failure.detail == "原值 50 · 目标 89/100 · 回读 50/100 · 0xFFFFFFFF")
         available.withLock { $0 = true }
         #expect(driver.apply(f.screens[0], attached: f.screens, target: 160).failure == failure)
+        #expect(driver.apply(f.screens[0], attached: f.screens, target: 160, refresh: true).failure == failure)
         #expect(writes.withLock { $0 } == [89, 89])
         let retry = driver.apply(f.screens[0], attached: f.screens, target: 160, retry: true)
         #expect(retry.current == 64 && retry.failure == nil && retry.issue == nil)

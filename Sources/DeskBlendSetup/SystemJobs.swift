@@ -2,6 +2,7 @@ import Foundation
 import LoginKit
 import PersonalSetupKit
 import Security
+import SystemKeychain
 
 /// Set up only the fixed DeskBlend system job. launchd itself starts the
 /// LoginWindow agent on the next login screen, never in the current desktop.
@@ -44,7 +45,7 @@ struct SystemJobs: SetupSystem {
 
     private func loginItem() throws -> [String: Any] {
         var keychain: SecKeychain?
-        let status = SecKeychainOpen("/Library/Keychains/System.keychain", &keychain)
+        let status = DBOpenSystemKeychain(&keychain)
         guard status == errSecSuccess, let keychain else { throw UpgradeFailure(.open, status: status) }
         return [
             kSecClass as String: kSecClassGenericPassword,

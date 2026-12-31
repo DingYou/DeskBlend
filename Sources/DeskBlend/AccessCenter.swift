@@ -2,6 +2,15 @@ import Foundation
 import LoginKit
 import Observation
 
+enum LockEntryMode: String, Codable, Sendable {
+    case off, direct, all
+
+    init(from decoder: any Decoder) throws {
+        let field = try decoder.singleValueContainer()
+        self = (try? field.decode(String.self)).flatMap(Self.init(rawValue:)) ?? .off
+    }
+}
+
 /// Stored inside the existing per-peer Keychain record. Legacy pairs have no grants.
 struct AccessGrant: Codable, Equatable, Sendable {
     var lock = false
@@ -9,11 +18,18 @@ struct AccessGrant: Codable, Equatable, Sendable {
     var remoteWake: WakeLease?
     var edgeWake: Bool?
     var resumeWake: ResumeWakeMode?
+    // Keep the old Boolean readable. A new key also lets older apps decode
+    // the rest of the pairing without enabling unrestricted edge entry.
     var edgeLock: Bool?
+    var edgeLockMode: LockEntryMode?
     var wakeLayout: DisplayLayout?
     var serverPin: String?
     var localLoginID: UUID?
     var bootContact: BootContact?
+
+    var lockEntry: LockEntryMode {
+        edgeLockMode ?? (edgeLock == true ? .direct : .off)
+    }
 }
 
 enum AccessSignal: Codable, Equatable, Sendable {
@@ -96,17 +112,35 @@ final class AccessCenter {
     private func currentConsole() -> ConsoleState { tickConsole ?? console() }
     var busy: Bool { receiver.active || control.engaged || login.managing != nil }
     var lockEnabled: Bool { links.trusted?.access?.lock == true && !blocked }
-    var edgeLockEnabled: Bool { links.trusted?.access?.edgeLock == true && !edgeBlocked }
+    var edgeLockMode: LockEntryMode { edgeBlocked ? .off : links.trusted?.access?.lockEntry ?? .off }
+    var edgeLockEnabled: Bool { edgeLockMode != .off }
+
+    /// Only the authenticated socket carrying this offer counts. A wake
+    /// request can use a previous interface, but input must never follow it.
+    var allowsEdgeRoute: Bool {
+        guard links.supportsAccess, let peer = links.online else { return false }
+        switch edgeLockMode {
+        case .off: return false
+        case .direct: return peer.route.kind.isDirect
+        case .all: return true
+        }
+    }
+    var edgeOffer: LoginOffer? {
+        guard let offer = control.offer, offer.surface == .locked, allowsEdgeRoute else { return nil }
+        return offer
+    }
 
     @discardableResult
-    func setEdgeLock(_ value: Bool) -> Bool {
-        if value {
+    func setEdgeLock(_ value: LockEntryMode) -> Bool {
+        if value != .off {
             guard state == .desktop, currentConsole() == .desktop, links.supportsAccess, !busy else { return false }
-        } else {
+        }
+        if value == .off || (value == .direct && edgeLockMode == .all) {
+            // A failed write must not silently restore sliding over Wi-Fi.
             edgeBlocked = true
             defaults?.set(true, forKey: edgeBlockedKey)
         }
-        guard links.updateAccess({ $0.edgeLock = value }) else { return false }
+        guard links.updateAccess({ $0.edgeLock = nil; $0.edgeLockMode = value }) else { return false }
         edgeBlocked = false
         defaults?.removeObject(forKey: edgeBlockedKey)
         return true

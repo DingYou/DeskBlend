@@ -5,7 +5,16 @@ folder="$stage/$name"
 mkdir -p "$folder" "$bundle/Contents/Helpers"
 tool="$bundle/Contents/Helpers/DeskBlendSetup"
 swift build -c "$config" --product DeskBlendSetup
-"$products/DeskBlendSetup" prepare "$daemon" "$agent" "$stage/payload.plist" ${controller_signer:+"$controller_signer"}
+if [ "$prepare_github" = yes ]; then
+    # CI signs without compiling or executing anything from the archive.
+    # Reserve space for both embedded signatures in the existing plist section.
+    "$products/DeskBlendSetup" prepare "$daemon" "$agent" "$stage/payload.plist"
+    plutil -insert controllerSigner -string "$controller_signer" "$stage/payload.plist"
+    plutil -convert xml1 "$stage/payload.plist"
+    /usr/bin/perl -e 'print " " x 65536' >> "$stage/payload.plist"
+else
+    "$products/DeskBlendSetup" prepare "$daemon" "$agent" "$stage/payload.plist" ${controller_signer:+"$controller_signer"}
+fi
 swift build -c "$config" --product DeskBlendSetup \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __dblogin -Xlinker "$stage/payload.plist"
 check_minimum "$products/DeskBlendSetup"
@@ -20,7 +29,9 @@ seal_personal_component DeskBlendSetupPin "$tool"
 seal_personal_component DeskBlendDaemonPin "$daemon"
 seal_personal_component DeskBlendAgentPin "$agent"
 if [ -n "$controller_signer" ]; then
-    plutil -insert DeskBlendControllerSigner -string "$controller_signer" "$bundle/Contents/Info.plist"
+    for component in Controller Daemon Agent Setup; do
+        plutil -insert "DeskBlend${component}Signer" -string "$controller_signer" "$bundle/Contents/Info.plist"
+    done
     if [ "${prepare_github:-no}" = yes ]; then
         # Bind the future signing certificate inside the sealed helper. This
         # intermediate app cannot pass the controller check until CI signs it.
@@ -32,16 +43,8 @@ if [ -n "$controller_signer" ]; then
         cat "$archive.sha256"
         exit 0
     fi
-    codesign --force --options runtime --timestamp=none --keychain "$controller_keychain" \
-        --sign "$controller_identity" --identifier local.deskblend.DeskBlend \
-        --entitlements Resources/DeskBlend.entitlements "$bundle"
-    expected="identifier \"local.deskblend.DeskBlend\" and certificate leaf = H\"$controller_identity\""
-    actual="$(codesign -dr - "$bundle" 2>&1 | sed -n 's/^designated => //p')"
-    [ "$actual" = "$expected" ] || { echo "Unexpected controller requirement: $actual" >&2; exit 1; }
-    codesign --verify --deep --strict -R="$expected" "$bundle"
-else
-    sign_component local.deskblend.DeskBlend "$bundle"
 fi
+sign_component local.deskblend.DeskBlend "$bundle"
 mv "$bundle" "$folder/DeskBlend.app"
 install -m 644 README.md "$folder/使用说明.md"
 sh Scripts/verify-personal.sh "$folder/DeskBlend.app"

@@ -20,14 +20,16 @@ struct EdgeRouter {
         paths = layout?.enabledSegments ?? []
     }
 
-    mutating func pause(now: TimeInterval) {
+    mutating func pause(now: TimeInterval, duration: TimeInterval = 0.32) {
         last = nil
         accumulated = 0
-        suspendedUntil = now + 0.32
+        suspendedUntil = now + duration
     }
 
-    mutating func push(at point: CGPoint, by delta: CGPoint, resistance: CGFloat, now: TimeInterval) -> Crossing? {
-        guard now >= suspendedUntil, let crossing = layout?.crossing(point: point, movement: delta, through: paths) else {
+    mutating func push(at point: CGPoint, by delta: CGPoint, resistance: CGFloat, now: TimeInterval,
+                       captured: TimeInterval? = nil) -> Crossing? {
+        guard min(captured ?? now, now) >= suspendedUntil,
+              let crossing = layout?.crossing(point: point, movement: delta, through: paths) else {
             accumulated = 0
             last = nil
             return nil

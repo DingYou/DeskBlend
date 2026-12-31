@@ -57,6 +57,14 @@ struct Latency: Equatable, Sendable {
         result.lastReply = lastReply
         return result
     }
+    // The UI publishes at most once a second. A sample can age out between
+    // publications without another reply or a reason to wake the UI.
+    func window(at now: TimeInterval) -> Self {
+        guard let oldest = samples.first, now - oldest.sent >= 60 else { return self }
+        var result = self
+        result.samples.removeAll { now - $0.sent >= 60 }
+        return result
+    }
     var timeouts: Int { samples.filter { $0.ms == nil }.count }
     var median: Double? {
         let values = samples.compactMap(\.ms).sorted()

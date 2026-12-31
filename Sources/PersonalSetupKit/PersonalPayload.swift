@@ -33,6 +33,9 @@ package struct UpgradeFailure: Error, LocalizedError, Equatable, Codable, Sendab
         case grant = "核对原登录授权"
         case session = "核对桌面控制会话"
         case oldService = "连接原登录服务"
+        case newService = "连接新登录服务"
+        case oldKeychain = "原登录服务访问系统钥匙串"
+        case newKeychain = "新登录服务读取系统钥匙串授权"
         // Kept as the wire-compatible stage name for older failure replies.
         case revoke = "由原服务撤销授权"
         case handoff = "核对升级会话"
@@ -55,7 +58,9 @@ package struct UpgradeFailure: Error, LocalizedError, Equatable, Codable, Sendab
         case .grant: "请核对原配对设备、连接模式和登录授权，刷新后重试。"
         case .session: "请保持桌面解锁，使用同一控制会话重新确认。"
         case .handoff: "未能与安装工具完成身份核验或通信。请重新打开「应用程序」中的 DeskBlend 后重试。"
-        case .oldService, .startup: "请检查「登录项与扩展」后刷新。"
+        case .oldService, .newService, .startup: "请检查「登录项与扩展」后刷新。"
+        case .oldKeychain: "请保留现有组件，核对创建授权时的服务签名。请勿手动删除钥匙串记录。"
+        case .newKeychain: "请检查服务签名是否改变。若需切换签名，可由原管理员卸载旧服务后重新安装并授权。"
         default: "请在当前版本刷新并重试。"
         }
         return "\(stage.rawValue)失败\(code)。\(rollback)\(hint)"
@@ -83,8 +88,10 @@ package struct PersonalComponents: Codable, Sendable {
                 throw SetupError.package
             }
         }
-        guard let daemonPin = LoginSigning.personalPin(daemon, role: .daemon),
-              let agentPin = LoginSigning.personalPin(agent, role: .agent) else { throw SetupError.package }
+        guard let daemonPin = LoginSigning.personalPin(daemon, role: .daemon, controllerSigner: controllerSigner),
+              let agentPin = LoginSigning.personalPin(agent, role: .agent, controllerSigner: controllerSigner) else {
+            throw SetupError.package
+        }
         let contents = agent.appendingPathComponent("Contents")
         return try Self(daemonPin: daemonPin, agentPin: agentPin, controllerSigner: controllerSigner,
                         service: Data(contentsOf: daemon),
@@ -135,8 +142,10 @@ package struct PersonalPayload: Sendable {
         }
         let daemonURL = url.appendingPathComponent("DeskBlendService")
         let agentURL = url.appendingPathComponent("DeskBlendLogin.app")
-        guard LoginSigning.personalPin(daemonURL, role: .daemon) == pins.daemon,
-              LoginSigning.personalPin(agentURL, role: .agent) == pins.agent else { throw SetupError.package }
+        guard LoginSigning.personalPin(daemonURL, role: .daemon, controllerSigner: pins.daemonSigner) == pins.daemon,
+              LoginSigning.personalPin(agentURL, role: .agent, controllerSigner: pins.agentSigner) == pins.agent else {
+            throw SetupError.package
+        }
     }
 
     static func write(_ bytes: Data, to url: URL, mode: mode_t) throws {

@@ -49,8 +49,18 @@ struct WireCodec {
             guard (1...Self.limit).contains(length) else { throw WireError.invalidSize }
             guard buffer.count >= length + 4 else { break }
             let payload = buffer.dropFirst(4).prefix(length)
-            result.append(try decoder.decode(Packet.self, from: payload))
+            let packet = try decoder.decode(Packet.self, from: payload)
             buffer.removeFirst(4 + length)
+            if case .input(.request) = packet {
+                // Codable ignores extra arguments. Acknowledge only a plain pointer
+                // request, never a partial request from a peer with other capabilities.
+                let root = try JSONSerialization.jsonObject(with: payload) as? [String: Any]
+                let input = root?["input"] as? [String: Any]
+                let command = input?["_0"] as? [String: Any]
+                let arguments = command?["request"] as? [String: Any]
+                guard arguments?.count == 2 else { continue }
+            }
+            result.append(packet)
         }
         guard buffer.count <= Self.limit + 4 else { throw WireError.invalidSize }
         return result
@@ -65,7 +75,9 @@ extension Packet {
               case .input(.event(let other, let b, let right)) = newer,
               id == other, a < b, left.flags == right.flags,
               case .move(let start, nil, let p) = left.action,
-              case .move(let end, nil, let q) = right.action, p == q else { return nil }
+              case .move(let end, nil, let q) = right.action, p == q, left.valid, right.valid,
+              start.x * end.x >= 0, start.y * end.y >= 0,
+              start.x * end.x + start.y * end.y > 0 || start == .zero || end == .zero else { return nil }
         let sum = InputFrame(.move(delta: start + end, drag: nil, pressure: p), flags: left.flags)
         return sum.valid ? .input(.event(id, b, sum)) : nil
     }

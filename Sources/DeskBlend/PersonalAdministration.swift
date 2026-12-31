@@ -40,7 +40,7 @@ enum PersonalAdministration {
             if action == .upgrade, upgrade == nil { throw UpgradeFailure(.session) }
             let listener = try UpgradeListener(id: id)
             listenerTask = Task {
-                try await listener.run(identity: confirmed.identity) { step in
+                try await listener.run(identity: confirmed.identity, upgrading: action == .upgrade) { step in
                     guard ConsoleState.current() == .desktop, !Task.isCancelled else { return .cancelled }
                     if step == .prepare {
                         if action == .upgrade {
@@ -49,14 +49,12 @@ enum PersonalAdministration {
                         return .ready
                     }
                     let paths = PersonalPaths.system
-                    guard paths.loadPins() == transition, paths.matchesJobs(), paths.matchesComponents(transition),
+                    let expected = step == .readBack ? confirmed.identity.pins : transition
+                    guard paths.loadPins() == expected, paths.matchesJobs(), paths.matchesComponents(expected),
                           let client = LoginServiceClient(role: .controller) else { return .unavailable }
                     if action == .uninstall {
-                        switch await client.send(.revoke) {
-                        case .status(nil): return .cleared
-                        case .denied: return .denied
-                        default: return .unavailable
-                        }
+                        let result = await client.send(.revoke)
+                        return result == .status(nil) ? .cleared : .failure(result)
                     }
                     guard let upgrade else { return .cancelled }
                     return await upgrade.handle(step) { await client.send($0) }

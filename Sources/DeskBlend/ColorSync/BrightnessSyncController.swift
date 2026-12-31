@@ -21,8 +21,10 @@ import Observation
     @ObservationIgnored private var suspended = false
     @ObservationIgnored private var terminated = false
     @ObservationIgnored private var reading: Task<Void, Never>?
-    @ObservationIgnored private var nextRead: TimeInterval = 0
+    @ObservationIgnored private var sampling = BrightnessSampling()
     @ObservationIgnored private var nextRefresh: TimeInterval = 0
+    @ObservationIgnored private var waitingForWakeSample = false
+    @ObservationIgnored private var wakeChecks: [TimeInterval] = []
     @ObservationIgnored private var sequence: UInt64 = 0
     @ObservationIgnored private var inbox: BrightnessInbox?
 
@@ -105,6 +107,12 @@ import Observation
         if value { stop(restore: false) } else { start() }
     }
 
+    func didWake() {
+        // The display can wake while the desktop is still locked. Start
+        // counting only when we can actually try the first DDC read.
+        waitingForWakeSample = options.enabled
+    }
+
     func terminate() {
         guard !terminated else { return }
         terminated = true
@@ -121,7 +129,7 @@ import Observation
     private func start() {
         guard options.enabled, !running, !suspended, !terminated, links.supportsBrightnessSync else { return }
         running = true
-        nextRead = 0
+        sampling = .init()
         if options.role == .receiver { advertise(available: false) }
         tick()
     }
@@ -137,6 +145,9 @@ import Observation
     }
 
     private func resetDirection(restore: Bool = false) {
+        sampling = .init()
+        if restore || direction != nil { waitingForWakeSample = false }
+        wakeChecks = []
         if restore && !suspended && links.desktopAllowed {
             for (id, output) in outputs {
                 let name = connected?.first { $0.id == id }?.label ?? "外接屏"
@@ -169,7 +180,6 @@ import Observation
               let winner = local.source(pin: pin, peer: peer, peerPin: remote) else { return }
         if winner == pin {
             direction = .source
-            nextRead = 0
         } else {
             direction = .receiver
             inbox = .init(source: peer.id, recipient: local.id, pin: remote)
@@ -201,21 +211,33 @@ import Observation
         for output in outputs.values { output.pause() }
         connected = nil
         panels = []
-        nextRead = 0
+        sampling.nextRead = 0
         updateScreens(retry: retry)
     }
 
-    private func updateScreens(retry: Bool = false) {
+    private func updateScreens(retry: Bool = false, recovering: Bool = false) {
         guard running, let direction else { return }
         guard let nits, direction == .source || inbox?.current(now: clock()) == nits else {
             for output in outputs.values { output.pause() }
             panels = []
             return
         }
-        let refresh = connected == nil
-        let attached = connected ?? screens()
+        if waitingForWakeSample {
+            waitingForWakeSample = false
+            let now = clock()
+            wakeChecks = [1, 3, 6, 10].map { now + $0 }
+        }
+        let refresh = connected == nil || recovering
+        let attached = refresh ? screens() : (connected ?? [])
+        if recovering {
+            // NSScreen can still be empty at the last display notification.
+            for panel in panels where !attached.contains(panel.screen) { outputs[panel.id]?.pause() }
+            panels.removeAll { !attached.contains($0.screen) }
+        }
         connected = attached
         for screen in attached {
+            if recovering, let panel = panels.first(where: { $0.id == screen.id }),
+               panel.issue != .unavailable && panel.issue != .noResponse { continue }
             let target = max(0, nits + (options.offsets[screen.id] ?? 0))
             let output = outputs[screen.id] ?? BrightnessOutput(access: access)
             outputs[screen.id] = output
@@ -231,6 +253,13 @@ import Observation
         }
     }
 
+    func brightnessKeyPressed(repeated: Bool) {
+        guard running, direction == .source else { return }
+        let now = clock()
+        sampling.keyPressed(repeated: repeated, now: now)
+        tick(now: now)
+    }
+
     func tick(now time: TimeInterval? = nil) {
         guard running else { return }
         let now = time ?? clock()
@@ -238,8 +267,11 @@ import Observation
             nits = nil
             updateScreens()
         }
-        guard options.role != .receiver, reading == nil, now >= nextRead, links.supportsBrightnessSync else { return }
-        nextRead = now + 0.5
+        if let next = wakeChecks.first, now >= next {
+            wakeChecks.removeAll { $0 <= now }
+            if nits != nil { updateScreens(recovering: true) }
+        }
+        guard options.role != .receiver, reading == nil, now >= sampling.nextRead, links.supportsBrightnessSync else { return }
         reading = Task { [weak self, source] in
             let value = BrightnessSource.nits(await source.read())
             guard let self, !Task.isCancelled, self.running, self.links.supportsBrightnessSync else { return }
@@ -248,13 +280,16 @@ import Observation
         }
     }
 
-    private func accept(_ value: Int?, now: TimeInterval) {
-        if local == nil || (local?.hasSensor == false && value != nil) {
-            advertise(available: value != nil)
+    private func accept(_ sample: Int?, now: TimeInterval) {
+        if local == nil || (local?.hasSensor == false && sample != nil) {
+            advertise(available: sample != nil)
         }
-        nextRead = now + (direction == .source ? 0.5 : 3)
-        guard direction == .source, let local, let peer, let pin = links.localPin,
-              nits != value || now >= nextRefresh else { return }
+        guard direction == .source, let local, let peer, let pin = links.localPin else {
+            sampling.nextRead = now + 3
+            return
+        }
+        let value = sampling.filter(sample, current: nits, now: now)
+        guard nits != value || now >= nextRefresh else { return }
         nits = value
         nextRefresh = now + 3
         sequence &+= 1

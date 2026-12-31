@@ -453,15 +453,44 @@ final class Transport: @unchecked Sendable {
     }
 
     private func deliver(_ socket: Socket) {
-        guard !socket.delivering, !socket.batches.isEmpty else { return }
+        guard !socket.delivering, let first = socket.batches.first else { return }
         socket.delivering = true
-        let batch = socket.batches.removeFirst()
-        let events = batch.packets.map { packet in
-            var receipt = batch.receipt
-            if case .pong(let token) = packet { receipt.probe = socket.probes.removeValue(forKey: token) }
-            return Event.received(socket.id, packet, receipt)
+        // Never wait to collect a batch. Only catch up if the main queue has
+        // already fallen behind. Keep the oldest receipt and charge the
+        // original packets/bytes until this whole group has been delivered.
+        let behind = socket.backlog.packets >= 8 && ProcessInfo.processInfo.systemUptime - first.receipt.decoded >= 0.004
+        var events: [Event] = []
+        var originals: [InputCommand] = []
+        func finishMotion() {
+            guard !originals.isEmpty, case .received(let id, let packet, var receipt) = events.last else { return }
+            receipt.originalMoves = originals
+            events[events.count - 1] = .received(id, packet, receipt)
+            originals = []
         }
-        DispatchQueue.main.async { [weak self, socket] in
+        var count = 0, bytes = 0, consumed = 0
+        for batch in socket.batches {
+            if consumed > 0 && (!behind || count + batch.packets.count > 64 || events.count >= 16) { break }
+            count += batch.packets.count
+            bytes += batch.bytes
+            consumed += 1
+            for packet in batch.packets {
+                if behind, case .received(_, let previous, let receipt) = events.last,
+                   let combined = previous.combined(with: packet),
+                   case .input(let first) = previous, case .input(let next) = packet {
+                    if originals.isEmpty { originals.append(first) }
+                    originals.append(next)
+                    events[events.count - 1] = .received(socket.id, combined, receipt)
+                    continue
+                }
+                finishMotion()
+                var receipt = batch.receipt
+                if case .pong(let token) = packet { receipt.probe = socket.probes.removeValue(forKey: token) }
+                events.append(.received(socket.id, packet, receipt))
+            }
+        }
+        finishMotion()
+        socket.batches.removeFirst(consumed)
+        DispatchQueue.main.async { [weak self, socket, events, count, bytes] in
             guard let self else { return }
             for event in events {
                 guard !socket.cancelled.withLock({ $0 }) else { return }
@@ -469,8 +498,8 @@ final class Transport: @unchecked Sendable {
             }
             self.io.async {
                 guard self.sockets[socket.id] != nil else { return }
-                socket.backlog.packets -= batch.packets.count
-                socket.backlog.bytes -= batch.bytes
+                socket.backlog.packets -= count
+                socket.backlog.bytes -= bytes
                 socket.delivering = false
                 self.deliver(socket)
                 self.receive(socket)

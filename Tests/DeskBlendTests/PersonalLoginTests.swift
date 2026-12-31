@@ -8,6 +8,42 @@ import Testing
                                     daemon: String(repeating: "b", count: 40),
                                     agent: String(repeating: "c", count: 40))
 
+    @Test func legacyReceiptsRemainAdHocAndSignerCannotChangeTheXPCRule() throws {
+        let bytes = try JSONEncoder().encode(pins)
+        let legacy = try #require(JSONSerialization.jsonObject(with: bytes) as? [String: String])
+        #expect(Set(legacy.keys) == ["controller", "daemon", "agent"])
+        #expect(try JSONDecoder().decode(PersonalPins.self, from: bytes).daemonSigner == nil)
+        for signer in ["", String(repeating: "g", count: 64), String(repeating: "0", count: 63), "\" or true"] {
+            let invalid = PersonalPins(controller: pins.controller, daemon: pins.daemon, agent: pins.agent,
+                                       daemonSigner: signer)
+            #expect(!invalid.valid && LoginPolicy.personal(invalid).requirement(for: .daemon) == nil)
+        }
+        let signed = PersonalPins(controller: pins.controller, daemon: pins.daemon, agent: pins.agent,
+                                  daemonSigner: String(repeating: "b", count: 64))
+        #expect(signed.valid && signed != pins)
+        #expect(LoginPolicy.personal(signed).requirement(for: .daemon) == LoginPolicy.personal(pins).requirement(for: .daemon))
+    }
+
+    @Test func agentCertificateMustMatchServiceAndSurviveReceiptRoundTrip() throws {
+        let signer = String(repeating: "d", count: 64)
+        func receipt(daemon: String?, agent: String) throws -> PersonalPins {
+            var fields = ["controller": pins.controller, "daemon": pins.daemon, "agent": pins.agent,
+                          "agentSigner": agent]
+            fields["daemonSigner"] = daemon
+            return try JSONDecoder().decode(PersonalPins.self, from: JSONEncoder().encode(fields))
+        }
+        let signed = try receipt(daemon: signer, agent: signer)
+        #expect(signed.valid)
+        let stored = try JSONDecoder().decode([String: String].self, from: JSONEncoder().encode(signed))
+        #expect(stored["agentSigner"] == signer)
+        #expect(LoginPolicy.personal(signed).requirement(for: .agent) == LoginPolicy.personal(pins).requirement(for: .agent))
+        for invalid in [try receipt(daemon: nil, agent: signer), try receipt(daemon: signer, agent: ""),
+                        try receipt(daemon: signer, agent: String(repeating: "e", count: 64))] {
+            #expect(!invalid.valid)
+            #expect(LoginPolicy.personal(invalid).requirement(for: .agent) == nil)
+        }
+    }
+
     @Test func exactRolePinsAreDistinctAndCannotChangeTheRule() throws {
         #expect(pins.valid)
         for role in LoginRole.allCases {

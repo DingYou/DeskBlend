@@ -37,7 +37,7 @@ final class SharingPair {
 }
 
 @Suite @MainActor struct ShareFlowTests {
-    @Test func dragOnlyTransfersAfterDropAndCannotBeReplayed() async throws {
+    @Test func fileOfferTransfersOnlyOnRequestAndCannotBeReplayed() async throws {
         let f = try SharingPair()
         defer { f.stop() }
         let url = f.scratch.url("document.txt")
@@ -59,67 +59,26 @@ final class SharingPair {
         #expect(try f.scratch.names().count == 2)
     }
 
-    @Test func promiseOnTheOtherDeskIncludesDirectoriesAndPreservesSource() async throws {
+    @Test func batchCopiesFilesAndDirectoriesWithoutReplacingOriginals() async throws {
         let f = try SharingPair()
         defer { f.stop() }
         try await f.start()
-        let local = TestDevice(), remote = TestDevice()
-        let key = "local.deskblend.drop.\(UUID())"
-        let storage = try #require(UserDefaults(suiteName: key))
-        let other = try #require(UserDefaults(suiteName: key + ".other"))
-        defer {
-            storage.removePersistentDomain(forName: key)
-            other.removePersistentDomain(forName: key + ".other")
-        }
-        let a = DeskController(links: f.pair.a, device: local, screens: SessionFixture.desk.local, defaults: storage)
-        let b = DeskController(links: f.pair.b, device: remote, screens: SessionFixture.desk.remote, defaults: other)
-        a.setReady(true)
-        b.setReady(true)
-        let clock = { ProcessInfo.processInfo.systemUptime }
-        try await eventually { a.session.enabled && b.session.enabled }
-        a.save(SessionFixture.desk)
-        try await eventually { b.layout == SessionFixture.desk.mirrored() }
-        let source = TestDrag(), target = TestDrag()
-        a.session.dragging = source
-        b.session.dragging = target
         let text = f.scratch.url("Readme.txt")
         let folder = f.scratch.url("照片")
         try Data("tiny".utf8).write(to: text)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         try Data([0, 127, 254]).write(to: folder.appendingPathComponent("a.bin"))
         let files = try #require(SelectedFiles([text, folder]))
-        source.selection = f.a.files.publish(files)
-        let edge = CGPoint(x: 1199, y: 400)
-        try await Task.sleep(for: .milliseconds(340))
-        _ = a.session.local(.init(.button(index: 0, down: true, count: 1, pressure: 1)), at: edge, now: clock())
-        let move = InputFrame(.move(delta: CGPoint(x: 40, y: 0), drag: 0, pressure: 1))
-        _ = a.session.local(move, at: edge, now: clock())
-        try await eventually { target.started == files.offer && source.released }
-        #expect(a.session.local(move, at: edge, now: clock()))
-        #expect(a.session.local(.init(.button(index: 0, down: false, count: 1, pressure: 0)), at: edge, now: clock()))
-        try await eventually { target.ended && target.position == CGPoint(x: 44, y: 400) }
-        let properties = f.b.files.providers(for: try #require(target.started))
-        let items = NativeFileDrag.items(for: properties, center: .init(x: 24, y: 24))
-        #expect(items.count == 2 && items.allSatisfy { $0.draggingFrame.width == 34 })
-        #expect(f.a.files.active.isEmpty && f.b.files.active.isEmpty)
-        let first = try #require(properties.first), second = try #require(properties.last)
-        let one = Task { try await redeem(first, to: text) }
-        let two = Task { try await redeem(second, to: folder) }
-        _ = try await (one.value, two.value)
+        let offer = try #require(f.a.files.publish(files))
+        let first = try await f.b.files.fetch(offer, index: 0, destination: text)
+        let second = try await f.b.files.fetch(offer, index: 1, destination: folder)
+        #expect(first.lastPathComponent == "Readme 2.txt")
+        #expect(second.lastPathComponent == "照片 2")
+        #expect(try Data(contentsOf: text) == Data("tiny".utf8))
         #expect(try Data(contentsOf: f.scratch.url("Readme 2.txt")) == Data("tiny".utf8))
         #expect(try Data(contentsOf: f.scratch.url("照片 2/a.bin")) == Data([0, 127, 254]))
         #expect(try Data(contentsOf: folder.appendingPathComponent("a.bin")) == Data([0, 127, 254]))
         #expect(f.left.types?.isEmpty != false && f.right.types?.isEmpty != false)
-    }
-
-    private func redeem(_ provider: NSFilePromiseProvider, to destination: URL) async throws {
-        let agent = try #require(provider.delegate)
-        try await withCheckedThrowingContinuation { (reply: CheckedContinuation<Void, Error>) in
-            agent.filePromiseProvider(provider, writePromiseTo: destination) { error in
-                if let error { reply.resume(throwing: error) }
-                else { reply.resume() }
-            }
-        }
     }
 
     @Test func independentClipboardToggleKeepsActiveFileJob() async throws {
@@ -143,6 +102,66 @@ final class SharingPair {
         try await eventually { !f.a.link.ready }
         f.a.set(.init(clipboard: true, files: false))
         try await eventually { f.a.link.ready && f.b.link.ready }
+    }
+
+    @Test func replacedDestinationDuringFetchDoesNotInterruptControl() async throws {
+        let pair = try PairFixture(), left = Desktop(), right = Desktop(), scratch = try ScratchSpace()
+        defer { pair.stop(); left.cleanUp(); right.cleanUp(); scratch.remove() }
+        let a = try left.app(pair.a), b = try right.app(pair.b)
+        defer { a.terminate(); b.terminate() }
+        try await pair.connect()
+        try await pair.pair()
+        for app in [a, b] {
+            app.setSharing(true)
+            app.setExchange(.init(clipboard: false, files: true))
+        }
+        try await eventually { a.desk.session.enabled && b.desk.session.enabled && a.exchange.link.ready && b.exchange.link.ready }
+        let sender = a.desk.session, receiver = b.desk.session
+        sender.takeOver(now: a.now)
+        try await eventually { sender.role == .driving && receiver.role == .receiving }
+        let session = try #require(receiver.receptionID)
+        let channel = try #require(pair.a.activeMetrics)
+        let generation = a.exchange.link.generation
+        let source = scratch.url("source"), target = scratch.url("target"), moved = scratch.url("moved")
+        let outside = scratch.url("outside")
+        try Data([1, 2, 3]).write(to: source)
+        for folder in [target, outside] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        }
+        let files = try #require(SelectedFiles([source]))
+        let offer = try #require(a.exchange.files.publish(files))
+        let receive = a.exchange.link.receive
+        a.exchange.link.receive = { packet in
+            if case .fetch = packet {
+                do {
+                    try FileManager.default.moveItem(at: target, to: moved)
+                    try FileManager.default.createSymbolicLink(at: target, withDestinationURL: outside)
+                } catch { Issue.record(error) }
+            }
+            await receive(packet)
+        }
+        let down = InputFrame(.key(code: 16, action: .down, keyboard: 40, repeated: false))
+        let up = InputFrame(.key(code: 16, action: .up, keyboard: 40, repeated: false))
+        #expect(sender.local(down, at: .zero, now: a.now))
+        try await eventually { right.keyboard.frames.last == down }
+        await #expect(throws: TransferError.disk) {
+            try await b.exchange.files.fetch(offer, index: 0, destination: target.appendingPathComponent("payload"))
+        }
+        try await eventually { a.exchange.files.active.isEmpty && b.exchange.files.active.isEmpty }
+        for folder in [moved, outside] {
+            #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
+        }
+        #expect(sender.local(up, at: .zero, now: a.now))
+        try await eventually { right.keyboard.frames.last == up }
+        #expect(Array(right.keyboard.frames.suffix(2)) == [down, up])
+        #expect(receiver.receptionID == session && pair.a.activeMetrics === channel)
+        #expect(a.exchange.link.ready && a.exchange.link.generation == generation)
+        a.exchange.link.receive = receive
+        // A cancelled selection is single-use. Copy again on the same connection.
+        let again = try #require(SelectedFiles([source]))
+        let retry = try #require(a.exchange.files.publish(again))
+        let result = try await b.exchange.files.fetch(retry, index: 0, destination: scratch.url("retry"))
+        #expect(try Data(contentsOf: result) == Data([1, 2, 3]))
     }
 
     @Test func inputLatencyDuringFileCopy() async throws {

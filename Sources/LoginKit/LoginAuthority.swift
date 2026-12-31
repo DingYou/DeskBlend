@@ -57,6 +57,7 @@ package enum LoginRequest: Codable, Sendable {
 package enum LoginReply: Codable, Equatable, Sendable {
     case status(LoginProfile?), material(LoginMaterial), valid, denied, unavailable
     case diagnosis(LoginCheck?)
+    case keychain(Int32)
 }
 
 package protocol LoginRecordStore: Sendable {
@@ -139,6 +140,9 @@ package final class LoginAuthority: @unchecked Sendable {
                     default: return .denied
                     }
                 }
+            } catch IdentityError.keychain(let status) {
+                guard case .manager(let uid) = caller, uid != 0 else { return .unavailable }
+                return .keychain(status)
             } catch { return .unavailable }
         }
     }

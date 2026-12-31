@@ -14,6 +14,13 @@ import Testing
         return converted
     }
 
+    @Test @MainActor func topEdgeActivationUsesAnInteriorSafePoint() {
+        let screens = [Monitor("main", 0, 0, 1200, 800)]
+        #expect(NativeInputDevice.activationSafePoint(for: .init(x: 400, y: 3), in: screens) == .init(x: 400, y: 32))
+        #expect(NativeInputDevice.activationSafePoint(for: .init(x: 400, y: 8), in: screens) == .init(x: 400, y: 32))
+        #expect(NativeInputDevice.activationSafePoint(for: .init(x: 400, y: 17), in: screens) == nil)
+    }
+
     @Test func keyboardAndMedia() throws {
         for input in [
             InputFrame(.key(code: 0, action: .down, keyboard: 41, repeated: true), flags: 0x100008),
@@ -23,6 +30,122 @@ import Testing
             InputFrame(.media(code: 16, down: true, repeated: false), flags: 0x00000a00),
             InputFrame(.media(code: 7, down: false, repeated: false), flags: 0x00000b00)
         ] { #expect(try roundTrip(input) == input) }
+    }
+
+    @MainActor private final class ShortcutMenu: NSObject {
+        let device = NativeInputDevice()
+        let bar = NSMenu()
+        let apple = NSMenu()
+        let panel: NSMenuItem
+        var actions: [NSMenuItem] = []
+        var posted: [InputFrame] = []
+
+        override init() {
+            _ = NSApplication.shared
+            bar.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = apple
+            apple.autoenablesItems = false
+            panel = apple.addItem(withTitle: "List", action: #selector(record(_:)), keyEquivalent: "⎋")
+            super.init()
+            panel.target = self
+            panel.keyEquivalentModifierMask = [.command, .option]
+            let alternate = apple.addItem(withTitle: "Alternate", action: #selector(record(_:)), keyEquivalent: "⎋")
+            alternate.target = self
+            alternate.keyEquivalentModifierMask = [.command, .option, .shift]
+            alternate.isAlternate = true
+            device.mainMenu = { [bar] in bar }
+            device.checkPermissions = { Permissions(listen: true, post: true, targets: true, secure: false) }
+            device.postKeyEvent = { [weak self] event in
+                if let frame = InputFrame.capture(event) { self?.posted.append(frame) }
+            }
+        }
+
+        @objc func record(_ sender: NSMenuItem) { actions.append(sender) }
+    }
+
+    private func escape(_ action: KeyAction = .down, flags: UInt64 = 0x180028, repeated: Bool = false) -> InputFrame {
+        InputFrame(.key(code: 53, action: action, keyboard: 41, repeated: repeated), flags: flags)
+    }
+
+    @Test @MainActor func forceQuitShowsOnlyTheListOncePerPressAndResetsOnDisconnect() {
+        let menu = ShortcutMenu()
+        let session = SessionFixture()
+        session.begin()
+        session.db.receive = { frame in
+            guard case .key = frame.action else { return false }
+            return menu.device.post(frame, at: .zero)
+        }
+        session.send(escape())
+        session.send(escape(repeated: true))
+        let modifierUp = InputFrame(.key(code: 55, action: .flags, keyboard: 41, repeated: false), flags: 0x80020)
+        session.send(modifierUp)
+        session.send(escape(flags: 0, repeated: true))
+        session.send(escape(.up, flags: 0))
+        #expect(menu.actions == [menu.panel])
+        #expect(menu.posted == [modifierUp])
+
+        session.send(escape(flags: 0x180050)) // Right-side modifiers.
+        session.b.stop(now: session.t)
+        #expect(menu.actions == [menu.panel, menu.panel])
+        #expect(menu.posted == [modifierUp])
+        let plain = escape(flags: 0)
+        #expect(menu.device.post(plain, at: .zero))
+        #expect(menu.posted == [modifierUp, plain])
+    }
+
+    @Test @MainActor func forceQuitIgnoresCapsLockAndRequiresAnUnambiguousAppleMenuItem() {
+        let menu = ShortcutMenu()
+        let down = escape(flags: 0x190050)
+        let up = escape(.up, flags: 0x10000)
+        #expect(menu.device.post(down, at: .zero))
+        #expect(menu.device.post(up, at: .zero))
+        #expect(menu.actions == [menu.panel])
+        #expect(menu.posted.isEmpty)
+
+        let duplicate = menu.apple.addItem(withTitle: "Other", action: #selector(ShortcutMenu.record(_:)), keyEquivalent: "⎋")
+        duplicate.target = menu
+        duplicate.keyEquivalentModifierMask = [.command, .option]
+        #expect(menu.device.post(down, at: .zero))
+        #expect(menu.device.post(up, at: .zero))
+        #expect(menu.actions == [menu.panel])
+        #expect(menu.posted == [down, up])
+    }
+
+    @Test @MainActor func forceQuitLeavesOtherKeysAndUnmatchedReleasesToQuartz() {
+        let menu = ShortcutMenu()
+        let frames = [escape(flags: 0), escape(flags: 0x80000), escape(flags: 0x100000), escape(flags: 0xc0000),
+                      escape(flags: 0x1a0000), escape(flags: 0x1c0000), escape(flags: 0x980000),
+                      escape(repeated: true), escape(.up),
+                      InputFrame(.key(code: 12, action: .down, keyboard: 41, repeated: false), flags: 0x180028)]
+        for frame in frames { #expect(menu.device.post(frame, at: .zero)) }
+        #expect(menu.actions.isEmpty)
+        #expect(menu.posted == frames)
+    }
+
+    @Test @MainActor func forceQuitFallsBackWhenTheListIsUnavailable() {
+        let menu = ShortcutMenu()
+        func expectFallback() {
+            menu.posted.removeAll()
+            let frames = [escape(), escape(repeated: true), escape(.up)]
+            for frame in frames { #expect(menu.device.post(frame, at: .zero)) }
+            #expect(menu.actions.isEmpty)
+            #expect(menu.posted == frames)
+        }
+        menu.panel.isEnabled = false
+        expectFallback()
+        menu.panel.isEnabled = true
+        menu.panel.isHidden = true
+        expectFallback()
+        menu.panel.isHidden = false
+        menu.device.checkPermissions = { Permissions(listen: true, post: true, targets: true, secure: true) }
+        expectFallback()
+        menu.device.checkPermissions = { Permissions(listen: true, post: true, targets: true, secure: false) }
+        menu.bar.items.first?.title = "Other"
+        expectFallback()
+        menu.bar.items.first?.title = ""
+        menu.apple.removeItem(menu.panel)
+        expectFallback()
+        menu.device.mainMenu = { nil }
+        expectFallback()
     }
 
     @Test func plainMotionKeepsPressureAndDeltasWithoutAButton() throws {

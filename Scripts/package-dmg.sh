@@ -28,7 +28,13 @@ expected="identifier \"local.deskblend.DeskBlend\" and $certificate"
 source_app=$(cd "$source_app" && pwd -P)
 codesign --verify --deep --strict -R="$expected" "$source_app"
 info="$source_app/Contents/Info.plist"
-[[ $(read_plist "$info" DeskBlendControllerSigner) == "$pin" ]] || fail "Unexpected signing certificate."
+for component in Controller Daemon Agent Setup; do
+    [[ $(read_plist "$info" "DeskBlend${component}Signer") == "$pin" ]] || fail "Unexpected $component certificate."
+done
+setup_hash=$(read_plist "$info" DeskBlendSetupPin)
+[[ $setup_hash =~ ^[0-9a-f]{40}$ ]] || fail "Missing installer pin."
+codesign --verify --strict -R="identifier \"local.deskblend.DeskBlend.Setup\" and $certificate and cdhash H\"$setup_hash\"" \
+    "$source_app/Contents/Helpers/DeskBlendSetup"
 for key in CFBundleIdentifier CFBundleExecutable CFBundleVersion CFBundleShortVersionString LSMinimumSystemVersion; do
     [[ $(read_plist "$info" "$key") == "$(read_plist "$project/Resources/Info.plist" "$key")" ]] || fail "Mismatched $key."
 done

@@ -28,7 +28,8 @@ package struct PersonalPlan: Equatable, Sendable {
     }
     package var stamp: String {
         let state = installed.map { value in
-            value.pins.controller + value.pins.daemon + value.pins.agent + (value.complete ? "+" : "-")
+            value.pins.controller + value.pins.daemon + value.pins.agent +
+                (value.pins.daemonSigner ?? "") + (value.pins.agentSigner ?? "") + (value.complete ? "+" : "-")
         } ?? "missing"
         return SHA256.hash(data: Data(state.utf8)).map { String(format: "%02x", $0) }.joined()
     }

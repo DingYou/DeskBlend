@@ -66,10 +66,12 @@ struct AccessPanel: View {
                         .disabled(wake.resumeWake == .off && !wake.canEnableResumeWake)
                 }
                 Divider()
-                LabeledRow(icon: "lock.open.display", title: "滑入对端锁屏",
-                           detail: "在接缝停留 0.7 秒后控制「\(peer)」主屏。点击后才发送按键，Esc 返回。需对端允许锁屏输入。") {
-                    Toggle("滑入对端锁屏", isOn: Binding(get: { access.edgeLockEnabled }, set: model.setEdgeLock))
-                        .labelsHidden().toggleStyle(.switch)
+                LabeledRow(icon: "lock.open.display", title: "滑入对端锁屏", detail: edgeLockDetail) {
+                    Picker("滑入对端锁屏", selection: Binding(get: { access.edgeLockMode }, set: model.setEdgeLock)) {
+                        Text("关闭").tag(LockEntryMode.off)
+                        Text("仅直连").tag(LockEntryMode.direct).disabled(!links.supportsAccess || access.busy)
+                        Text("开启").tag(LockEntryMode.all).disabled(!links.supportsAccess || access.busy)
+                    }.labelsHidden().pickerStyle(.segmented)
                         .disabled(!access.edgeLockEnabled && (!links.supportsAccess || access.busy))
                 }
             }
@@ -112,6 +114,16 @@ struct AccessPanel: View {
             Button("允许唤醒") { if model.confirmControl(source) { wake.setSharing(true) } }
         } message: {
             Text("通过配对连接发送网卡地址及本地网段，供对端在局域网广播唤醒包。广播不加密，不含密码。此操作不会更改系统电源设置。")
+        }
+    }
+
+    private var edgeLockDetail: String {
+        switch access.edgeLockMode {
+        case .off: return "仅手动控制。需对端开启「锁屏时接收输入」。"
+        case .direct where links.online?.route.kind.isDirect == false:
+            return "当前为非直连，请手动控制。仅雷雳或 USB 直连时可滑入。"
+        case .direct: return "雷雳或 USB 直连时可滑入已授权的锁屏。沿原接缝滑回或按 Esc 返回。"
+        case .all: return "所有连接均可滑入已授权的锁屏。沿原接缝滑回或按 Esc 返回。"
         }
     }
 

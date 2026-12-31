@@ -3,6 +3,73 @@ import CoreGraphics
 import CryptoKit
 import Foundation
 
+/// AppKit already has these values while reporting an EDR ramp. The Quartz
+/// generation also covers mode, rotation and mirroring changes with equal frames.
+struct DisplayParameters {
+    struct Panel: Equatable {
+        let id: CGDirectDisplayID
+        let frame: CGRect
+        var scale: CGFloat
+    }
+
+    var panels: [Panel]
+    var headroom: [CGFloat]
+    var generation: UInt64
+
+    @MainActor static func current(generation: UInt64) -> Self? {
+        let screens = NSScreen.screens
+        guard (1...16).contains(screens.count) else { return nil }
+        var parameters = Self(panels: [], headroom: [], generation: generation)
+        for screen in screens {
+            let frame = screen.frame, scale = screen.backingScaleFactor
+            let value = screen.maximumExtendedDynamicRangeColorComponentValue
+            guard let id = screen.cgDirectDisplayID, id != kCGNullDirectDisplay, !frame.isEmpty,
+                  scale.isFinite, scale > 0, value.isFinite, value >= 1 else { return nil }
+            parameters.panels.append(.init(id: id, frame: frame, scale: scale))
+            parameters.headroom.append(value)
+        }
+        return parameters
+    }
+}
+
+/// Local display modes can change without changing the desktop's point bounds.
+/// Keep pixel sizes and mirrored outputs out of the shared layout and its wire format.
+struct DisplaySnapshot {
+    struct Mode: Equatable {
+        let pixels: CGSize
+        let mirrors: CGDirectDisplayID
+    }
+
+    var screens: [Monitor]
+    var modes: [CGDirectDisplayID: Mode]?
+
+    var isUsable: Bool { modes?.isEmpty == false && Monitor.validGroup(screens) }
+
+    func matches(_ previous: Self) -> Bool {
+        modes?.isEmpty == false && modes == previous.modes && Monitor.sameLayout(screens, as: previous.screens)
+    }
+
+    @MainActor static func current() -> Self {
+        Self(screens: Monitor.current(), modes: onlineModes())
+    }
+
+    private static func onlineModes() -> [CGDirectDisplayID: Mode]? {
+        // Include non-drawable mirror destinations that NSScreen omits.
+        var ids = [CGDirectDisplayID](repeating: kCGNullDirectDisplay, count: 17)
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success,
+              (1...16).contains(count) else { return nil }
+        var modes: [CGDirectDisplayID: Mode] = [:]
+        for id in ids.prefix(Int(count)) {
+            guard id != kCGNullDirectDisplay, modes[id] == nil, let mode = CGDisplayCopyDisplayMode(id),
+                  mode.pixelWidth > 0, mode.pixelHeight > 0 else { return nil }
+            modes[id] = Mode(pixels: CGSize(width: mode.pixelWidth, height: mode.pixelHeight),
+                             mirrors: CGDisplayMirrorsDisplay(id))
+        }
+        return modes
+    }
+}
+
 /// All routing coordinates are Quartz global *points*, origin at the upper
 /// left of the Mac's main display. No Retina pixel conversion is involved.
 struct Monitor: Codable, Equatable, Identifiable, Sendable {
@@ -22,23 +89,31 @@ struct Monitor: Codable, Equatable, Identifiable, Sendable {
     @MainActor static func current() -> [Self] {
         var displays: [Self] = []
         for screen in NSScreen.screens {
-            guard let number = screen.deviceDescription[.init("NSScreenNumber")] as? NSNumber else { continue }
-            let display = number.uint32Value
+            guard let display = screen.cgDirectDisplayID, display != kCGNullDirectDisplay else { return [] }
             guard CGDisplayMirrorsDisplay(display) == kCGNullDirectDisplay else { continue }
             let rect = CGDisplayBounds(display)
+            guard let rotation = Int(exactly: CGDisplayRotation(display).rounded()) else { return [] }
             var id = "display-\(display)"
             if let uuid = CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue() {
                 id = CFUUIDCreateString(nil, uuid) as String
             }
             if displays.contains(where: { $0.id == id }) { id += "-\(display)" }
             displays.append(.init(id, rect.minX, rect.minY, rect.width, rect.height,
-                                  rotation: Int(CGDisplayRotation(display).rounded()) % 360,
+                                  rotation: rotation % 360,
                                   name: String(screen.localizedName.prefix(40))))
         }
         return displays.sorted { a, b in
             if a.rect.origin == .zero { return b.rect.origin != .zero }
             if b.rect.origin == .zero { return false }
             return a.id < b.id
+        }
+    }
+
+    /// Match the fields used to route input, independent of labels and enumeration order.
+    static func sameLayout(_ screens: [Self], as previous: [Self]) -> Bool {
+        guard screens.count == previous.count, validGroup(screens) else { return false }
+        return screens.allSatisfy { screen in
+            previous.contains { $0.id == screen.id && $0.rect == screen.rect && $0.rotation == screen.rotation }
         }
     }
 

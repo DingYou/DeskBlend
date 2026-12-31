@@ -31,7 +31,7 @@ enum SetupControl: Equatable {
     }
 
     // The system helper never receives a credential or a public login profile.
-    // Only the foreground user's signed application can talk to the old broker.
+    // Only the foreground user's signed application can talk to either broker.
     func handle(_ step: UpgradeStep, using operation: LoginManagement.Operation?) async -> UpgradeResponse {
         guard valid(), step == expected else { return .cancelled }
         if step == .prepare {
@@ -43,7 +43,7 @@ enum SetupControl: Equatable {
         guard let operation else { return .unavailable }
         let status = await operation(.status)
         guard valid() else { return .cancelled }
-        guard case .status(let grant) = status else { return status == .denied ? .denied : .unavailable }
+        guard case .status(let grant) = status else { return .failure(status) }
         if let grant {
             guard grant.owner == getuid() else { return .denied }
             if case .remote(_, let pin, let mode) = origin {
@@ -51,11 +51,14 @@ enum SetupControl: Equatable {
             }
         }
         guard matchesGrant(grant) else { return .failed }
+        if step == .readBack { return grant == previous ? .cleared : .failed }
         let confirmed = await operation(.status)
         guard valid() else { return .cancelled }
-        guard case .status(let current) = confirmed else { return confirmed == .denied ? .denied : .unavailable }
+        guard case .status(let current) = confirmed else { return .failure(confirmed) }
         guard current == grant, matchesGrant(current) else { return .failed }
         previous = grant
+        deadline = now() + 15
+        expected = .readBack
         return .cleared
     }
 }

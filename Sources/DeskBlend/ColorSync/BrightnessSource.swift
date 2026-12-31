@@ -2,6 +2,37 @@ import CoreGraphics
 import Darwin
 import Foundation
 
+/// Filter once, before either Mac converts nits to a display-specific level.
+/// Never let an unconfirmed value slip through a periodic refresh.
+struct BrightnessSampling {
+    var nextRead: TimeInterval = 0
+    private var fastUntil: TimeInterval = 0
+    private var keyUntil: TimeInterval = 0
+    private var pending: (nits: Int, since: TimeInterval)?
+
+    mutating func keyPressed(repeated: Bool, now: TimeInterval) {
+        keyUntil = now + 0.8
+        fastUntil = keyUntil
+        if !repeated { nextRead = 0 }
+    }
+
+    mutating func filter(_ sample: Int?, current: Int?, now: TimeInterval) -> Int? {
+        // Noise around a rounding boundary must not extend the fast window.
+        if let value = sample, let current, value != current,
+           abs(value - current) <= 2, now >= keyUntil {
+            if pending?.nits != value { pending = (value, now) }
+            if let pending, now < pending.since + 0.6 {
+                nextRead = now + 0.2
+                return current
+            }
+        }
+        pending = nil
+        if sample != current { fastUntil = now + 0.8 }
+        nextRead = now + (now < fastUntil ? 0.1 : 1)
+        return sample
+    }
+}
+
 /// CoreBrightness reports the SDR panel level after automatic brightness
 /// adjustments. DisplayNitsKey and the slider position can both diverge from it.
 actor BrightnessSource {

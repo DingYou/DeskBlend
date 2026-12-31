@@ -76,6 +76,12 @@ class EventTap {
     nonisolated static func isInjected(_ event: CGEvent, marker: Int64) -> Bool {
         event.integer(42) == marker
     }
+    nonisolated static func movementTime(_ event: CGEvent, now: TimeInterval) -> TimeInterval {
+        // A main-thread stall can deliver old physical pushes after cooldown.
+        // Quartz timestamps use the local uptime clock, in nanoseconds.
+        let stamp = event.timestamp
+        return stamp == 0 ? now : min(now, Double(stamp) / 1_000_000_000)
+    }
     nonisolated static func isEscape(_ event: CGEvent) -> Bool {
         event.type == .keyDown && event.integer(9) == 53 && event.flags.contains([.maskControl, .maskAlternate])
     }
@@ -95,7 +101,8 @@ class EventTap {
             escape()
             return true
         }
-        capturedAt = ProcessInfo.processInfo.systemUptime
+        let now = ProcessInfo.processInfo.systemUptime
+        capturedAt = type == .mouseMoved ? Self.movementTime(event, now: now) : now
         defer { capturedAt = nil }
         guard let frame = InputFrame.capture(event, type: type) else {
             if mode == .share, isDriving(), GestureAdapter.types.contains(type.rawValue) {

@@ -35,6 +35,16 @@ struct Permissions: Equatable {
         Self(listen: CGPreflightListenEventAccess(), post: CGPreflightPostEventAccess(),
              targets: ControlAccess.check(prompt: false), secure: DBIsSecureInput())
     }
+
+    /// Scheduled preflights only. Secure input is sampled again on MainActor
+    /// when applying the result. Explicit grants and handoffs use current().
+    @concurrent static func preflight(_ metrics: TimingMetrics?) async -> Self {
+        let start = ProcessInfo.processInfo.systemUptime
+        let value = Self(listen: CGPreflightListenEventAccess(), post: CGPreflightPostEventAccess(),
+                         targets: ControlAccess.check(prompt: false), secure: false)
+        metrics?.record(.backgroundPermissions, from: start, to: ProcessInfo.processInfo.systemUptime)
+        return value
+    }
 }
 
 enum PermissionState { case allowed, needsReopen, missing }

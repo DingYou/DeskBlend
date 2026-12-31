@@ -104,17 +104,26 @@ enum EventDelivery {
 }
 
 import AppKit
+import Carbon.HIToolbox
 import GestureBridge
 
 @MainActor
 final class NativeInputDevice: InputDevice {
+    static let activationMenuBarHotZone: CGFloat = 16
+    static let activationSafeInset: CGFloat = 32
+
     let marker: Int64 = .random(in: 1...Int64.max)
     let capsLock = CapsLockMonitor()
     private let source: CGEventSource?
     private let cursor = CursorHold()
     private var previousApplication: NSRunningApplication?
     weak var windows: WindowPresence?
+    var checkPermissions: () -> Permissions = Permissions.current
+    var mainMenu: () -> NSMenu? = { NSApp?.mainMenu }
+    var postKeyEvent: (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) }
+    var screens: @MainActor () -> [Monitor] = Monitor.current
     var onActivationRequest: () -> Void = {}
+    private var consumedEscape = false
     private var lastMotion: TimeInterval = 0
     let keyboard: any KeyboardDevice
 
@@ -127,6 +136,12 @@ final class NativeInputDevice: InputDevice {
         source?.setLocalEventsFilterDuringSuppressionState(all, state: .eventSuppressionStateRemoteMouseDrag)
     }
 
+    var pointerFocus: PointerFocus {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return .other }
+        if NSApp.isActive && front == .current { return .current }
+        return !NSApp.isActive && front == previousApplication ? .previous : .other
+    }
+
     /// Quartz supports disassociation in the foreground. Request activation
     /// once. The activation callback and the fallback tick both verify focus.
     func park() -> PointerCapture {
@@ -134,24 +149,42 @@ final class NativeInputDevice: InputDevice {
         guard let front = NSWorkspace.shared.frontmostApplication else { return .waiting }
         if !NSApp.isActive || front != .current {
             if let previousApplication {
-                return front == previousApplication || front == .current ? .waiting : .failed
+                return front == previousApplication || front == .current ? .waiting : .lostFocus
             }
             if front == .current || NSApp.isActive { return .waiting }
-            guard Permissions.current().ready else { return .failed }
+            let grants = checkPermissions()
+            guard grants.ready else { return grants.secure ? .secureInput : .permissionDenied }
+            if let current = CGEvent(source: nil)?.location,
+               let safe = Self.activationSafePoint(for: current, in: screens()) {
+                guard cursor.prepareForActivation(from: current, to: safe) else { return .failed }
+            }
             previousApplication = front
-            windows?.beginPointerActivation()
             onActivationRequest()
-            NSApp.activate(ignoringOtherApps: true)
+            windows?.beginPointerActivation()
+            // Ordering a key panel can itself complete or cancel activation.
+            if previousApplication != nil, pointerFocus == .previous {
+                NSApp.activate(ignoringOtherApps: true)
+            }
             return .waiting
         }
-        guard Permissions.current().ready, NSApp.isActive, NSWorkspace.shared.frontmostApplication == .current,
-              let current = CGEvent(source: nil)?.location else { return .failed }
-        let screens = Monitor.current()
-        guard let screen = screens.first(where: { $0.rect.hasPoint(current) }) else { return .failed }
+        let grants = checkPermissions()
+        guard grants.ready else { return grants.secure ? .secureInput : .permissionDenied }
+        guard pointerFocus == .current else { return .lostFocus }
+        guard let current = CGEvent(source: nil)?.location else { return .failed }
+        guard let screen = screens().first(where: { $0.rect.hasPoint(current) }) else { return .failed }
         let target = screen.rect.insetBy(dx: 12, dy: 12).clamped(current)
         guard cursor.acquire(at: target) else { return .failed }
         capsLock.start()
         return .held
+    }
+
+    /// Keep AppKit's activation panel from completing an auto-hidden menu bar reveal.
+    static func activationSafePoint(for point: CGPoint, in screens: [Monitor]) -> CGPoint? {
+        guard let screen = screens.first(where: { $0.rect.hasPoint(point) }),
+              point.y <= screen.rect.minY + activationMenuBarHotZone else { return nil }
+        let safe = screen.rect.insetBy(dx: activationSafeInset, dy: activationSafeInset)
+        guard !safe.isEmpty else { return nil }
+        return safe.clamped(point)
     }
 
     func maintainAnchor() -> Bool {
@@ -192,6 +225,8 @@ final class NativeInputDevice: InputDevice {
         // Recognized gesture payloads already belong to the session. Sending
         // them earlier would run a second round of hardware interpretation.
         switch frame.action {
+        case .key:
+            if !handleForceQuitShortcut(frame) { postKeyEvent(event) }
         case .gesture: event.post(tap: .cgSessionEventTap)
         case .wheel(let wheel) where !wheel.zoom && event.integer(88) == 0:
             event.post(tap: .cgSessionEventTap)
@@ -199,6 +234,36 @@ final class NativeInputDevice: InputDevice {
         }
         return true
     }
+
+    private func handleForceQuitShortcut(_ frame: InputFrame) -> Bool {
+        guard case .key(UInt16(kVK_Escape), let action, _, let repeated) = frame.action else { return false }
+        // The release may arrive after the modifiers, or from session teardown.
+        if consumedEscape {
+            if action == .up { consumedEscape = false }
+            return true
+        }
+        let modifiers = NSEvent.ModifierFlags(rawValue: UInt(frame.flags))
+            .intersection(.deviceIndependentFlagsMask).subtracting(.capsLock)
+        guard action == .down, !repeated, modifiers == [.option, .command],
+              checkPermissions().ready, NSApp?.currentSystemPresentationOptions.contains(.disableForceQuit) == false
+        else { return false }
+
+        // AppKit exposes the system Apple menu through accessibility children,
+        // and uses the Escape symbol for its shortcut. Never invoke the Shift alternate.
+        let escape = "⎋"
+        guard let apple = mainMenu()?.accessibilityChildren()?.first as? NSMenuItem,
+              apple.title == "", let menu = apple.submenu,
+              let items = menu.accessibilityChildren() as? [NSMenuItem] else { return false }
+        let matches = items.filter { $0.keyEquivalent == escape && $0.keyEquivalentModifierMask == modifiers }
+        guard matches.count == 1, let item = matches.first, !item.isAlternate, !item.isHidden, item.isEnabled,
+              let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                                          timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0,
+                                          context: nil, characters: escape, charactersIgnoringModifiers: escape,
+                                          isARepeat: false, keyCode: UInt16(kVK_Escape)) else { return false }
+        consumedEscape = menu.performKeyEquivalent(with: event)
+        return consumedEscape
+    }
+
     func haptic() {
         NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
     }
@@ -208,6 +273,7 @@ final class NativeInputDevice: InputDevice {
 /// Caps Lock monitor is installed by this helper.
 @MainActor final class CursorHold {
     private var anchor: CGPoint?
+    private var pendingRestore: CGPoint?
     private var hidden = false
     private var detached = false
 
@@ -216,8 +282,22 @@ final class NativeInputDevice: InputDevice {
         return point.distanceSquared(to: anchor) <= 2
     }
 
+    /// Move only during activation and retain the exact point for a failed handoff.
+    func prepareForActivation(from origin: CGPoint, to safe: CGPoint) -> Bool {
+        guard anchor == nil, !hidden, !detached else { return false }
+        pendingRestore = origin
+        guard origin.distanceSquared(to: safe) <= 2 ||
+              NativeInputDevice.hold(safe, read: { CGEvent(source: nil)?.location },
+                                     warp: { CGWarpMouseCursorPosition($0) == .success }) else {
+            pendingRestore = nil
+            return false
+        }
+        return true
+    }
+
     func acquire(at position: CGPoint) -> Bool {
-        guard anchor == nil, NSApp.isActive, let origin = CGEvent(source: nil)?.location else { return false }
+        guard anchor == nil, NSApp.isActive, let current = CGEvent(source: nil)?.location else { return false }
+        let origin = pendingRestore ?? current
         hidden = CGDisplayHideCursor(CGMainDisplayID()) == .success
         guard hidden else { return false }
         detached = CGAssociateMouseAndMouseCursorPosition(0) == .success
@@ -231,11 +311,12 @@ final class NativeInputDevice: InputDevice {
     }
 
     func release(to target: CGPoint?) {
-        if let anchor { CGWarpMouseCursorPosition(target ?? anchor) }
+        if let restore = target ?? pendingRestore ?? anchor { CGWarpMouseCursorPosition(restore) }
         if detached { CGAssociateMouseAndMouseCursorPosition(1) }
         if hidden { CGDisplayShowCursor(CGMainDisplayID()) }
         hidden = false
         detached = false
         anchor = nil
+        pendingRestore = nil
     }
 }

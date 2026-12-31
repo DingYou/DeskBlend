@@ -29,7 +29,8 @@ final class DeskController {
         links.onInput = { [weak self] in
             guard let self else { return }
             guard self.inputAllowed() else { self.setReady(false); return }
-            self.session.receive($0, now: self.now, arrived: self.links.inputArrival)
+            let receipt = self.links.inputReceipt
+            self.session.receive($0, now: self.now, arrived: receipt?.arrived, originalMoves: receipt?.originalMoves ?? [])
         }
         links.onSite = { [weak self] in self?.updateRemote($0, ready: $1) }
         links.onLayout = { [weak self] in self?.accept($0) }
@@ -40,15 +41,15 @@ final class DeskController {
         return .init(defaults: defaults, localPin: local, peerPin: peer)
     }
     private func changed(_ connected: Bool) {
-        invalidatePeerDesktop()
+        invalidatePeerDesktop(reason: .disconnected)
         onLink?()
         if connected { announce() }
     }
-    func invalidatePeerDesktop() {
+    func invalidatePeerDesktop(reason: ControlEnd = .unavailable) {
         peerReady = false
         peerScreens = []
         layout = nil
-        configure()
+        configure(reason: reason)
     }
     private func announce() {
         guard links.online != nil, Monitor.validGroup(screens) else { return }
@@ -62,28 +63,32 @@ final class DeskController {
 
     private func updateRemote(_ monitors: [Monitor], ready: Bool) {
         guard let archive, Monitor.validGroup(monitors) else { return }
-        let changed = peerScreens != monitors
+        // Keep the same routing snapshot for label-only changes and reordering.
+        // Rebuilding it would make InputSession release a held drag or key.
+        let changed = !Monitor.sameLayout(monitors, as: peerScreens)
         let becameReady = ready && !peerReady
-        peerScreens = monitors
+        if changed { peerScreens = monitors }
         peerReady = ready
-        if changed { layout = archive.load(local: screens, remote: monitors) }
+        if changed, Monitor.validGroup(screens) { layout = archive.load(local: screens, remote: monitors) }
         // An unlocking peer has forgotten our screens even if its own screens
         // haven't changed. Reply once on the rising edge, never on every echo.
         if changed || becameReady {
             announce()
-            if let update = archive.saved(local: screens, remote: monitors) { links.publish(.layout(update)) }
+            if let update = archive.saved(local: screens, remote: peerScreens) { links.publish(.layout(update)) }
         }
-        configure()
+        configure(reason: changed ? .layout : .unavailable)
     }
     func updateScreens(_ monitors: [Monitor]) {
-        guard monitors != screens else { return }
-        session.stop(now: now)
-        screens = monitors
+        guard monitors != screens, !Monitor.sameLayout(monitors, as: screens) else { return }
+        session.stop(now: now, reason: .layout)
         if !Monitor.validGroup(monitors) {
+            // Withdraw readiness with the last valid site. An empty site is
+            // invalid on the wire, but losing a display does not lose trust.
+            setReady(false)
+            screens = []
             layout = nil
-            localReady = false
-            links.disconnectCurrent()
         } else {
+            screens = monitors
             if !peerScreens.isEmpty { layout = archive?.load(local: monitors, remote: peerScreens) }
             announce()
             if let update = archive?.saved(local: screens, remote: peerScreens) { links.publish(.layout(update)) }
@@ -108,12 +113,12 @@ final class DeskController {
         if value { readySince = now }
         // The peer must see readiness before our new keyboard session ID.
         if value { announce() }
-        configure()
+        configure(reason: .unavailable)
         if !value { announce() }
     }
-    private func configure() {
+    private func configure(reason: ControlEnd = .layout) {
         let time = now
         session.configure(layout: layout, enabled: localReady && peerReady && links.online != nil, now: time,
-                          readyDuration: time - readySince)
+                          readyDuration: time - readySince, reason: reason)
     }
 }

@@ -6,8 +6,8 @@ action="${1:---verify}"
 prepare_github=no
 case "$action" in
     --app|--personal|--adhoc|--prepare-github)
-        # ZIPs use the dedicated identity for the controller only. The
-        # installer, daemon and agent keep their exact ad hoc build pins.
+        # All four components use one certificate, distinct identifiers and
+        # exact build pins. The GitHub prebuild has no access to the key.
         if [ "${SIGN_IDENTITY:--}" != "-" ]; then
             echo "Do not set SIGN_IDENTITY for ZIPs. Developer ID signing is for package-login.sh --release only." >&2
             exit 64
@@ -89,15 +89,24 @@ sign_component() {
         fi
         xcrun strip -S "$executable"
     fi
-    if [ "$1" = local.deskblend.DeskBlend ]; then
-        codesign --force --options runtime "$timestamp" --sign "$identity" --identifier "$1" \
-            --entitlements Resources/DeskBlend.entitlements "$2"
-    else
-        codesign --force --options runtime "$timestamp" --sign "$identity" --identifier "$1" "$2"
+    component_id="$1"
+    component_path="$2"
+    set -- --force --options runtime "$timestamp" --identifier "$component_id"
+    if [ "$component_id" = local.deskblend.DeskBlend ]; then
+        set -- "$@" --entitlements Resources/DeskBlend.entitlements
     fi
-    codesign --verify --strict --verbose=2 "$2"
+    if [ "$action" = --app ] && [ -n "$controller_signer" ] && [ "$prepare_github" = no ]; then
+        codesign "$@" --keychain "$controller_keychain" --sign "$controller_identity" "$component_path"
+        expected="identifier \"$component_id\" and certificate leaf = H\"$controller_identity\""
+        actual="$(codesign -dr - "$component_path" 2>&1 | sed -n 's/^designated => //p')"
+        [ "$actual" = "$expected" ] || { echo "Unexpected $component_id requirement: $actual" >&2; exit 1; }
+        codesign --verify --strict -R="$expected" "$component_path"
+    else
+        codesign "$@" --sign "$identity" "$component_path"
+        codesign --verify --strict --verbose=2 "$component_path"
+    fi
     if [ "$action" = --release ]; then
-        team="$(codesign -dv --verbose=4 "$2" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+        team="$(codesign -dv --verbose=4 "$component_path" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
         test -n "$team"
         case "$INSTALLER_IDENTITY" in *"($team)") ;; *) echo "Installer team mismatch" >&2; exit 1 ;; esac
     fi

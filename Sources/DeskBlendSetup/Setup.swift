@@ -48,7 +48,14 @@ private final class OfflineJobs: SetupSystem {
         let installer = PersonalInstaller(paths: paths, system: OfflineJobs())
         let plan = try PersonalInventory(paths: paths).plan(for: content.identity)
         let request = try PersonalRequest(.install, plan: plan, pid: parent == nil ? getpid() : getppid(), uid: getuid())
-        if let parent, !request.matchesController(at: parent) { throw SetupError.unauthorized }
+        if let parent {
+            // Only this offline check accepts a movable app. proc_pidpath keeps
+            // the physical /private/tmp prefix that standardizedFileURL drops.
+            guard let path = realpath(parent.path, nil) else { throw SetupError.unauthorized }
+            defer { free(path) }
+            let physical = URL(fileURLWithFileSystemRepresentation: path, isDirectory: true, relativeTo: nil)
+            guard request.matchesController(at: physical) else { throw SetupError.unauthorized }
+        }
         _ = try Administrator.script(request, identity: content.identity) // Compile only, never execute.
         guard try installer.apply(.install, payload: content, confirmed: plan) == .installed,
               paths.matchesJobs(), try installer.apply(content) == .current else { throw SetupError.package }

@@ -7,11 +7,18 @@ package struct PersonalPins: Codable, Equatable, Sendable {
     package let controller: String
     package let daemon: String
     package let agent: String
+    // Legacy personal daemons were ad hoc signed, even in signed ZIPs.
+    package let daemonSigner: String?
+    // Earlier releases signed only the controller and daemon with the certificate.
+    package let agentSigner: String?
 
-    package init(controller: String, daemon: String, agent: String) {
+    package init(controller: String, daemon: String, agent: String, daemonSigner: String? = nil,
+                 agentSigner: String? = nil) {
         self.controller = controller
         self.daemon = daemon
         self.agent = agent
+        self.daemonSigner = daemonSigner
+        self.agentSigner = agentSigner
     }
     package subscript(role: LoginRole) -> String {
         switch role {
@@ -22,9 +29,12 @@ package struct PersonalPins: Codable, Equatable, Sendable {
     }
     package var valid: Bool {
         let hashes = Set([controller, daemon, agent])
-        return hashes.count == 3 && hashes.allSatisfy {
-            $0.utf8.count == 40 && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+        func hex(_ text: String, length: Int) -> Bool {
+            text.utf8.count == length && text.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
         }
+        if let daemonSigner, !hex(daemonSigner, length: 64) { return false }
+        if let agentSigner, agentSigner != daemonSigner { return false }
+        return hashes.count == 3 && hashes.allSatisfy { hex($0, length: 40) }
     }
 }
 
@@ -160,8 +170,8 @@ package struct PersonalPaths: Sendable {
             && safeFile(daemon) && safeFile(executable(.agent))
             && safeFile(contents.appendingPathComponent("Info.plist"))
             && safeFile(contents.appendingPathComponent("_CodeSignature/CodeResources"))
-            && LoginSigning.personalPin(daemon, role: .daemon) == pins.daemon
-            && LoginSigning.personalPin(agent, role: .agent) == pins.agent
+            && LoginSigning.personalPin(daemon, role: .daemon, controllerSigner: pins.daemonSigner) == pins.daemon
+            && LoginSigning.personalPin(agent, role: .agent, controllerSigner: pins.agentSigner) == pins.agent
     }
 
     package func protectedFile(_ url: URL, limit: Int = 4096) -> Data? {

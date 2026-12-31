@@ -96,6 +96,7 @@ final class LoginManagement {
         case pending = "等待系统批准"
         case enabled = "服务已连接"
         case unavailable = "无法连接"
+        case keychain = "钥匙串访问失败"
         case denied = "无管理权限"
     }
     private let links: Connections
@@ -226,8 +227,8 @@ final class LoginManagement {
         if let revocationNotice, links.error == revocationNotice { links.error = nil }
         revocationNotice = nil
     }
-    private func failedRevocation(_ message: String, denied: Bool = false) {
-        connection = denied ? .denied : .unavailable
+    private func failedRevocation(_ message: String, state: Installation = .unavailable) {
+        connection = state
         issue = message
         revocationNotice = message
         links.error = message
@@ -255,6 +256,7 @@ final class LoginManagement {
         if case .status(let current?) = result, !retiring, permitted(), !modeChanged(for: current) {
             switch await operation(.diagnosis(current.id)) {
             case .diagnosis(let check): diagnosis = check
+            case .keychain(let status): checkError = Self.keychainIssue(status)
             case .denied: checkError = "没有读取自检记录的权限。请核对原授权账户和设备后刷新。"
             default: checkError = "读取自检记录时服务未响应。请检查后台项目并刷新。"
             }
@@ -425,6 +427,7 @@ final class LoginManagement {
         guard case .status(let current?) = result else {
             report(result)
             if retiring || result == .unavailable { await revoke() }
+            else if case .keychain = result { announce() }
             return
         }
         let validConsent = setupControl() == origin && settingsAllowed() &&
@@ -461,7 +464,9 @@ final class LoginManagement {
             links.clearLocalLoginID()
             retirement(false)
         } else if result == .denied {
-            failedRevocation("撤销未获批准。请使用原授权管理员账户重试。", denied: true)
+            failedRevocation("撤销未获批准。请使用原授权管理员账户重试。", state: .denied)
+        } else if case .keychain(let status) = result {
+            failedRevocation("授权尚未确认撤销。" + Self.keychainIssue(status), state: .keychain)
         } else {
             failedRevocation("系统服务尚未确认撤销。请恢复服务并刷新。")
         }
@@ -498,7 +503,16 @@ final class LoginManagement {
         rejected = !links.updateAccess { $0.serverPin = pin }
         changed?()
     }
+    private static func keychainIssue(_ status: Int32) -> String {
+        "登录服务无法访问系统钥匙串（系统错误 \(status)）。请核对服务签名和原授权，保留现有组件。"
+    }
     private func report(_ result: LoginReply?) {
+        if case .keychain(let status) = result {
+            connection = .keychain
+            profile = nil
+            issue = Self.keychainIssue(status)
+            return
+        }
         issue = result == .denied ? "只有本机当前管理员及原授权账户可以管理此设备。" :
             "系统服务未响应。请检查后台项目批准状态，再刷新。"
     }

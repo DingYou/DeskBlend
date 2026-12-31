@@ -189,7 +189,7 @@ struct LoginRecoveryTests {
 
     enum BatchEnd: CaseIterable, Sendable { case complete, localCancel, remoteCancel, disconnect, changed, timeout }
     @Test(arguments: BatchEnd.allCases)
-    func filePromiseBatchProtectsBothEndsUntilFinished(_ end: BatchEnd) async throws {
+    func fileTransferBatchProtectsBothEndsUntilFinished(_ end: BatchEnd) async throws {
         let pair = try PairFixture()
         let defaults = try #require(UserDefaults(suiteName: suite))
         let left = NSPasteboard.withUniqueName(), right = NSPasteboard.withUniqueName()

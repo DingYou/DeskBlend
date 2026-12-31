@@ -100,7 +100,7 @@ final class SetupFixture {
     /// Sign inert test binaries in temporary app bundles. No job ever runs.
     func payload(_ revision: Int = 1, wrongHelper: Bool = false, wrongAgent: Bool = false,
                  claimedSigner: String? = nil, embeddedSigner: String? = nil,
-                 socketProbe: Bool = false) throws -> (PersonalPayload, URL) {
+                 componentSigners: [String: String] = [:], socketProbe: Bool = false) throws -> (PersonalPayload, URL) {
         let base = paths.root.appendingPathComponent("Build \(revision)")
         try fm.createDirectory(at: base, withIntermediateDirectories: false)
         let source = base.appendingPathComponent("fixture.c")
@@ -148,6 +148,7 @@ final class SetupFixture {
                                                   "--identifier", "local.deskblend.DeskBlend.Setup", tool.path])
                     info["DeskBlendSetupPin"] = wrongHelper ? String(repeating: "0", count: 40) : try hash(tool)
                     if let claimedSigner { info["DeskBlendControllerSigner"] = claimedSigner }
+                    for (key, value) in componentSigners { info[key] = value }
                     for (key, value) in pins { info[key] = value }
                 }
                 try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
@@ -436,17 +437,16 @@ final class SetupFixture {
     @Test @MainActor func managementClosesDataChannelsAndInvalidatesOldFileOffers() async throws {
         let (f, payload) = try await SetupFixture.prepared { try $0.payload(9).0 }
         let plan = try PersonalInventory(paths: f.paths).plan(for: payload.identity)
-        let pair = try PairFixture()
-        let left = NSPasteboard.withUniqueName(), right = NSPasteboard.withUniqueName()
+        let pair = try PairFixture(), desktop = Desktop()
+        let left = NSPasteboard.withUniqueName(), right = desktop.board
         let peer = Sharing(links: pair.a, board: left)
-        let app = AppModel(connections: pair.b, board: right, secureInput: { false })
-        app.access.console = { .desktop }
+        let app = try desktop.app(pair.b)
         defer {
             peer.set(.off)
             app.terminate()
             pair.stop()
             left.releaseGlobally()
-            right.releaseGlobally()
+            desktop.cleanUp()
         }
         try await pair.connect()
         try await pair.pair()
@@ -481,6 +481,7 @@ final class SetupFixture {
         app.exchange.files.cancel(offer.id)
         _ = await pending.result
         peer.link.receive = receive
+        try #require(login.managementBlocker == nil)
 
         let fresh = try #require(SelectedFiles([input]))
         let oldOffer = try #require(app.exchange.files.publish(fresh))
@@ -612,6 +613,15 @@ final class SetupFixture {
         #expect(throws: SetupError.package) { try f.payload(2, claimedSigner: "invalid") }
         #expect(throws: SetupError.package) { try f.payload(3, embeddedSigner: String(repeating: "b", count: 64)) }
         #expect(throws: SetupError.package) { try f.payload(4, embeddedSigner: "invalid") }
+    }
+
+    @Test func adHocAppCannotClaimFixedInstallerOrAgent() throws {
+        let f = try SetupFixture()
+        let signer = String(repeating: "b", count: 64)
+        for (index, fields) in [["DeskBlendAgentSigner": signer], ["DeskBlendSetupSigner": signer],
+                                ["DeskBlendAgentSigner": signer, "DeskBlendSetupSigner": signer]].enumerated() {
+            #expect(throws: SetupError.package) { try f.payload(index + 1, componentSigners: fields) }
+        }
     }
 
     @Test func signedAppRejectsAnUnexpectedEmbeddedToolOrReceiver() throws {

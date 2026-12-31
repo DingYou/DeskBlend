@@ -173,15 +173,6 @@ struct InputLedger {
     var neutral: Bool {
         buttons.isEmpty && keys.isEmpty && media.isEmpty && modifiers.isEmpty && !hasGesture
     }
-    var dragging: Bool { !buttons.isEmpty }
-    var primaryOnly: Bool {
-        buttons == [0] && keys.isEmpty && modifiers.isEmpty && media.isEmpty &&
-        wheel == nil && gestures.keys.allSatisfy { $0 == .contacts }
-    }
-    mutating func endFileDrag() {
-        buttons.remove(0)
-        gestures[.contacts] = nil
-    }
     var hasGesture: Bool {
         wheel != nil || gestures.contains { kind, frame in
             kind != .contacts || (frame.hid?.contactCount ?? 0) > 1

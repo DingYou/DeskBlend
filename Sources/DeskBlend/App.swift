@@ -1,6 +1,7 @@
 import AppKit
 import AudioBridge
 import SwiftUI
+import Synchronization
 import UserNotifications
 
 @main
@@ -54,7 +55,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private var item: NSStatusItem?
     private var window: NSWindow?
     private var model: AppModel!
-    private var displayRefresh: Task<Void, Never>?
+    private let readDisplays: @MainActor () -> DisplaySnapshot
+    private var lastDisplays: DisplaySnapshot
+    var readParameters: (@MainActor () -> DisplayParameters?)?
+    private var lastParameters: DisplayParameters?
+    private var displayRefresh: Timer?
+    private var refreshAfter: TimeInterval = 0
+    private var displayRetry: TimeInterval = 0.3
     private var lastInvitation: [String: TimeInterval] = [:]
     private var entryPin: String?
     private var entryAlert: String?
@@ -66,6 +73,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
     private weak var statusButton: NSButton?
     private var displayedStatus: Status?
 
+    nonisolated private static let displayGeneration = Mutex<UInt64>(0)
+    nonisolated private static let reconfigured: CGDisplayReconfigurationCallBack = { _, flags, _ in
+        AppDelegate.displayGeneration.withLock { $0 &+= 1 }
+        guard !flags.contains(.beginConfigurationFlag) else { return }
+        // If AppKit reported its update first, recheck mode-only changes once
+        // Quartz has finished. Several displays can share a single recheck.
+        Task { @MainActor in
+            guard let app = NSApp?.delegate as? AppDelegate, app.readParameters != nil,
+                  app.lastParameters?.generation != AppDelegate.displayGeneration.withLock({ $0 }) else { return }
+            app.screenChange()
+        }
+    }
+
     private struct Status: Equatable {
         let symbol: String
         let title: String
@@ -76,8 +96,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         let latency: AppModel.LatencyReading
     }
 
-    init(model: AppModel? = nil) {
+    init(model: AppModel? = nil, readDisplays: @escaping @MainActor () -> DisplaySnapshot = DisplaySnapshot.current) {
         self.model = model
+        self.readDisplays = readDisplays
+        self.lastDisplays = readDisplays()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -109,6 +131,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         NSApp.mainMenu = Self.makeMainMenu(for: model)
         installAlerts()
         observeSystem()
+        if !lastDisplays.isUsable { screenChange() }
+        model.windows.preparePointerPanel()
         model.launch()
         updateStatus()
         showWindow()
@@ -144,8 +168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         return main
     }
 
-    private func observeSystem() {
-        let workspace = NSWorkspace.shared.notificationCenter
+    func observeWorkspace(_ workspace: NotificationCenter) {
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
                      NSWorkspace.sessionDidResignActiveNotification] {
             workspace.addObserver(self, selector: #selector(suspend), name: name, object: nil)
@@ -154,9 +177,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
                      NSWorkspace.sessionDidBecomeActiveNotification] {
             workspace.addObserver(self, selector: #selector(resume), name: name, object: nil)
         }
+    }
+
+    private func observeSystem() {
+        observeWorkspace(NSWorkspace.shared.notificationCenter)
         let distributed = DistributedNotificationCenter.default()
         distributed.addObserver(self, selector: #selector(lockScreen), name: .init("com.apple.screenIsLocked"), object: nil)
         distributed.addObserver(self, selector: #selector(unlockScreen), name: .init("com.apple.screenIsUnlocked"), object: nil)
+        observeDisplayConfiguration()
         NotificationCenter.default.addObserver(self, selector: #selector(screenChange),
                                                 name: NSApplication.didChangeScreenParametersNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(profileChange),
@@ -179,24 +207,99 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         }
     }
     @objc private func profileChange() { model.colorSync.displaysChanged() }
-    @objc private func screenChange() {
-        model.cancelEdge()
-        model.brightnessSync.displaysChanged()
-        model.desk.session.stop(now: model.now)
-        displayRefresh?.cancel()
-        displayRefresh = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(300))
-            guard let self, !Task.isCancelled else { return }
-            model.desk.updateScreens(Monitor.current())
-            model.colorSync.displaysChanged()
-            model.brightnessSync.displaysChanged()
+
+    func observeDisplayConfiguration() {
+        // Fall back to a full read for every notification if registration fails.
+        guard readParameters == nil, CGDisplayRegisterReconfigurationCallback(Self.reconfigured, nil) == .success else { return }
+        readParameters = { DisplayParameters.current(generation: AppDelegate.displayGeneration.withLock { $0 }) }
+    }
+
+    private func checkDisplays() -> Bool {
+        let current = model.links.measure(.displays) {
+            let next = readParameters?()
+            defer { lastParameters = next }
+            // Always read Quartz at the start and end of a burst, and on
+            // any event we cannot identify as one more EDR step.
+            if displayRefresh != nil, !model.desk.session.displayChangePending, lastDisplays.modes != nil,
+               let previous = lastParameters, let next, next.generation == previous.generation,
+               next.panels == previous.panels, next.headroom != previous.headroom {
+                return lastDisplays
+            }
+            let sample = readDisplays()
+            // Retry an incomplete read once, synchronously. Never mask a change
+            // already visible in the routing coordinates or delay a stop.
+            if sample.screens.isEmpty && (sample.modes == nil || sample.modes == lastDisplays.modes) ||
+                sample.modes == nil && Monitor.sameLayout(sample.screens, as: lastDisplays.screens) {
+                return readDisplays()
+            }
+            return sample
         }
+        let changed = !current.matches(lastDisplays) ||
+            (!model.desk.session.displayChangePending && !Monitor.sameLayout(current.screens, as: model.desk.screens))
+        lastDisplays = current
+        guard changed else { return false }
+        if model.desk.session.displayChangePending { return current.isUsable }
+        model.desk.session.displayChangePending = true
+        model.cancelEdge()
+        model.desk.session.stop(now: model.now, reason: .layout)
+        return true
+    }
+
+    @objc func screenChange() {
+        // AppKit also posts this on every step of an EDR transition. Stopping
+        // even an idle session resets the edge push and its cooldown.
+        let changed = checkDisplays()
+        let now = model.now
+        refreshAfter = now + 0.3
+        if changed {
+            displayRefresh?.invalidate()
+            model.brightnessSync.displaysChanged()
+        } else if displayRefresh != nil { return }
+        // Ordinary ramps may extend the quiet period up to one second. A real
+        // change keeps its 300 ms recheck even if further EDR updates arrive.
+        scheduleRefresh(by: changed ? refreshAfter : now + 1)
+    }
+
+    private func scheduleRefresh(by deadline: TimeInterval) {
+        // AppKit can run a nested loop without draining main-actor tasks.
+        let delay = max(0, min(refreshAfter, deadline) - model.now)
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshDisplays(by: deadline) }
+        }
+        displayRefresh = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func refreshDisplays(by deadline: TimeInterval) {
+        guard model.now >= min(refreshAfter, deadline) else { return scheduleRefresh(by: deadline) }
+        displayRefresh = nil
+        _ = checkDisplays()
+        // The final notification can precede Quartz becoming readable. Keep
+        // both directions blocked until a verified layout replaces the old one.
+        guard lastDisplays.isUsable else {
+            refreshAfter = model.now + displayRetry
+            displayRetry = min(5, displayRetry * 2)
+            return scheduleRefresh(by: refreshAfter)
+        }
+        displayRetry = 0.3
+        if !Monitor.sameLayout(lastDisplays.screens, as: model.desk.screens) {
+            model.desk.updateScreens(lastDisplays.screens)
+        }
+        model.desk.session.displayChangePending = false
+        model.colorSync.displaysChanged()
+        model.brightnessSync.displaysChanged()
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
         if let model, model.desk.session.role == .requesting, model.desk.inputAllowed() {
             let ready = NSApp.isActive && NSWorkspace.shared.frontmostApplication == .current
             model.desk.session.activationChanged(active: true, frontmost: ready, now: model.now)
+        }
+        if let model, model.desk.session.role == .driving {
+            // park() checked live grants immediately before capture. The
+            // fallback tick may also have completed before this notification.
+            model.pollPermissions()
+            return
         }
         model?.refreshPermissions()
         if model?.page == .permissions { model?.reviewPermissions() }
@@ -224,7 +327,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUser
         return .terminateLater
     }
     func applicationWillTerminate(_ notification: Notification) {
-        displayRefresh?.cancel()
+        if readParameters != nil {
+            CGDisplayRemoveReconfigurationCallback(Self.reconfigured, nil)
+            readParameters = nil
+        }
+        displayRefresh?.invalidate()
         model?.terminate()
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

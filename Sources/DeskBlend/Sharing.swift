@@ -7,7 +7,6 @@ final class Sharing {
     let files: FileTransfers
     let clipboard: ClipboardSync
     var transferringFiles: Bool { files.transferring || clipboard.receivingFiles }
-    @ObservationIgnored var onReset: () -> Void = {}
     @ObservationIgnored var permitted: () -> Bool = { true }
     @ObservationIgnored private var active: ShareOptions = .off
     @ObservationIgnored private var lastClipboardPoll: TimeInterval = 0
@@ -21,10 +20,7 @@ final class Sharing {
             guard let self else { return }
             let before = self.active, current = self.link.effective
             self.active = current
-            if before.files && !current.files {
-                self.onReset()
-                self.files.reset()
-            }
+            if before.files && !current.files { self.files.reset() }
             if before.clipboard != current.clipboard { self.clipboard.reset() }
             else if before.files && !current.files { self.clipboard.clearFiles() }
             else if current.clipboard && !before.files && current.files { self.clipboard.enableFiles() }

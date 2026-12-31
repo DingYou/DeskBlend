@@ -14,8 +14,8 @@ package enum LoginRole: CaseIterable, Sendable {
 }
 
 package enum LoginSigning {
-    /// Only the desktop controller can use the certificate pinned in the setup
-    /// payload. The service receipt still restricts each role to its exact build.
+    /// All components can share a certificate. Role identifiers and exact
+    /// per-build pins remain distinct, including during a legacy upgrade.
     package static func personalPin(_ url: URL, role: LoginRole, controllerSigner: String? = nil) -> String? {
         personalPin(url, identifier: role.identifier, controllerSigner: controllerSigner)
     }
@@ -23,8 +23,8 @@ package enum LoginSigning {
     // The installer has its own signing identity. Never give it an XPC role.
     package static let setupIdentifier = "local.deskblend.DeskBlend.Setup"
 
-    package static func setupPin(_ url: URL) -> String? {
-        personalPin(url, identifier: setupIdentifier)
+    package static func setupPin(_ url: URL, controllerSigner: String? = nil) -> String? {
+        personalPin(url, identifier: setupIdentifier, controllerSigner: controllerSigner)
     }
 
     private static func personalPin(_ url: URL, identifier: String, controllerSigner: String? = nil) -> String? {
@@ -43,7 +43,7 @@ package enum LoginSigning {
               allowedEntitlements(record[kSecCodeInfoEntitlementsDict as String], identifier: identifier) else { return nil }
         let adHoc = flags.uint32Value & 2 != 0
         if let controllerSigner {
-            guard identifier == LoginRole.controller.identifier, !adHoc,
+            guard !adHoc,
                   let chain = record[kSecCodeInfoCertificates as String] as? [SecCertificate],
                   chain.count == 1, let leaf = chain.first,
                   SecCertificateCopySubjectSummary(leaf) as String? == "DeskBlend Local Code Signing" else { return nil }

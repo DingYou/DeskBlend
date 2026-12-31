@@ -1,6 +1,7 @@
 import Foundation
 import LoginKit
 import Security
+import SystemKeychain
 
 /// This component runs exclusively in the system launchd domain. Bind every
 /// operation to the system keychain, never an interactive user's search list.
@@ -16,7 +17,7 @@ struct SystemLoginStore: LoginRecordStore {
     private func query(add: Bool = false) throws -> [String: Any] {
         guard geteuid() == 0 else { throw IdentityError.invalid }
         var keychain: SecKeychain?
-        let status = SecKeychainOpen("/Library/Keychains/System.keychain", &keychain)
+        let status = DBOpenSystemKeychain(&keychain)
         guard status == errSecSuccess, let keychain else { throw IdentityError.keychain(status) }
         var attributes: [String: Any] = record
         attributes[kSecClass as String] = kSecClassGenericPassword
