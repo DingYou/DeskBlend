@@ -116,6 +116,7 @@ final class NativeInputDevice: InputDevice {
     let capsLock = CapsLockMonitor()
     private let source: CGEventSource?
     private let cursor = CursorHold()
+    private let locator = PointerLocator()
     private var previousApplication: NSRunningApplication?
     weak var windows: WindowPresence?
     var checkPermissions: () -> Permissions = Permissions.current
@@ -263,6 +264,9 @@ final class NativeInputDevice: InputDevice {
         consumedEscape = menu.performKeyEquivalent(with: event)
         return consumedEscape
     }
+
+    func locatePointer() { locator.show() }
+    func dismissPointerLocator() { locator.dismiss() }
 
     func haptic() {
         NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
