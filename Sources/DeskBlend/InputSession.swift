@@ -33,6 +33,8 @@ protocol InputDevice: AnyObject {
     @discardableResult func restore(to target: CGPoint?) -> (() -> Bool)?
     func post(_ frame: InputFrame, at position: CGPoint) -> Bool
     func actual(_ predicted: CGPoint) -> CGPoint
+    func locatePointer()
+    func dismissPointerLocator()
     func haptic()
 }
 
@@ -148,6 +150,7 @@ final class InputSession {
     @ObservationIgnored private var localBrightnessKeys = Set<UInt16>()
     @ObservationIgnored private var injected = InputLedger()
     @ObservationIgnored private var receiverMotion = ReceiverMotion()
+    @ObservationIgnored private var pointerShake = PointerShake()
     @ObservationIgnored private var activeID: UUID?
     // Never use a peer-supplied request ID to bind local administrator consent.
     private(set) var receptionID: UUID?
@@ -363,7 +366,7 @@ final class InputSession {
                 return
             }
             counter = index
-            deliver(input, layout: layout, now: now)
+            deliver(input, layout: layout, now: now, arrived: arrival)
         case .pulse:
             if role == .driving || role == .receiving {
                 trace.mark(.pulseHandled, at: now)
@@ -391,7 +394,7 @@ final class InputSession {
         }
     }
 
-    private func deliver(_ input: InputFrame, layout: DisplayLayout, now: TimeInterval) {
+    private func deliver(_ input: InputFrame, layout: DisplayLayout, now: TimeInterval, arrived: TimeInterval) {
         if case .move(let delta, let drag, _) = input.action {
             let diff = CGPoint(x: delta.x * speed, y: delta.y * speed)
             let next = layout.local.constrained(position + diff, from: position)
@@ -405,12 +408,26 @@ final class InputSession {
         guard device.post(input, at: position) else { deliveryFailed(now); return }
         if let elapsed = onPosted() { posting.record(seconds: elapsed) }
         injected.apply(input, now: now)
+        switch input.action {
+        case .move(let delta, nil, _) where injected.neutral:
+            // A busy main thread can dispatch several slow moves back-to-back.
+            if pointerShake.push(delta, at: arrived) { device.locatePointer() }
+        case .gesture(let g) where g.kind == .contacts && injected.neutral:
+            break // Single-finger tracking can send contacts between mouse moves.
+        default:
+            resetPointerLocator()
+        }
         onDelivered(input)
         if case .gesture(let g) = input.action, g.kind == .pressure, let activeID {
             let pressed = (g.fields[143] ?? 0) >= 2 && !g.isTerminal
             if pressed && !forcePressed { send(.feedback(activeID)) }
             forcePressed = pressed
         }
+    }
+
+    private func resetPointerLocator() {
+        pointerShake = PointerShake()
+        device.dismissPointerLocator()
     }
 
     private func deliveryFailed(_ now: TimeInterval) {
@@ -577,6 +594,7 @@ final class InputSession {
             if retired.count > 64 { retired.removeFirst() }
         }
         if previous == .receiving {
+            resetPointerLocator()
             if destination != nil { keyboard.poll(now: now, driving: false, force: true) }
             for release in injected.releaseAll() { _ = device.post(release, at: position) }
         } else if previous == .driving || awaitingPointer {

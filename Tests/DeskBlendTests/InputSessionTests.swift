@@ -14,6 +14,7 @@ final class TestDevice: InputDevice, KeyboardDevice {
     var canHoldPointer = true
     var allow = true
     var haptics = 0
+    var locatingPointer = false
     var canSwitchInputSource = true
     var deferSelection = false
     var restoredApplicationReady: (() -> Bool)?
@@ -48,6 +49,8 @@ final class TestDevice: InputDevice, KeyboardDevice {
     }
     func actual(_ predicted: CGPoint) -> CGPoint { readback ?? predicted }
     func haptic() { haptics += 1 }
+    func locatePointer() { locatingPointer = true }
+    func dismissPointerLocator() { locatingPointer = false }
 }
 
 @MainActor
